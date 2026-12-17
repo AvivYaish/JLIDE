@@ -1,0 +1,22 @@
+{
+	"manifest_version": 1,
+	"id": "com.github.avivyaish.jlide",
+	"app_min_version": "3.0",
+	"version": "1.0.0",
+	"name": "JLIDE",
+	"description": "Lite IDE functionality in Joplin.",
+	"author": "Aviv Yaish",
+	"homepage_url": "https://github.com/AvivYaish/",
+	"keywords": [
+		"outline",
+		"toc",
+		"sidebar",
+		"navigation",
+		"tabs",
+		"folding"
+	],
+	"platforms": [
+		"desktop",
+		"mobile"
+	]
+}
