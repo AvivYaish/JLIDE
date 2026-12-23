@@ -1,197 +1,354 @@
-/* global webviewApi */ // JLIDE's UI: the side panel, the tab bar and the pickers. Talks only to the plugin.
-(function start() {
-	const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`), send = msg => webviewApi.postMessage(msg);
-	// Joplin's commands, run by the plugin; movable: a notebook, live or deleted
-	const command = (name, ...args) => send({ type: 'command', name, args }), openNote = id => command('openNote', id), movable = id => /^(folders|trash)\//.test(id), onMessage = fn => webviewApi.onMessage(m => fn(m.message || m));
-	const $ = (selector, root = document) => root.querySelector(selector), flip = (set, x) => set.delete(x) || set.add(x);
-	// Scrolling as steps: one a mouse notch, or each 50 px of a touchpad's scroll; at most one each 60 ms, so that a long scroll keeps stepping
-	const anywhere = e => e.ctrlKey && (e.altKey || e.getModifierState('AltGraph')) && (e.shiftKey ? 'stepNote' : 'stepHeading'); // Ctrl+Alt+scroll over the panel or tabs: headings; with Shift, notes
-	const wheelSteps = step => { let sum = 0, seen = 0, stepped = 0; return (e, ...args) => { const d = (e.deltaY || e.deltaX) * (e.deltaMode ? 40 : 1), now = Date.now(); e.preventDefault(); if (!d) return;
-		sum = now - seen > 200 || Math.sign(d) !== Math.sign(sum) ? Math.sign(d) * 50 : Math.max(-100, Math.min(100, sum + d)); seen = now; // a new scroll steps at once
-		if (Math.abs(sum) >= 50 && now - stepped >= 60) { stepped = now; sum -= Math.sign(sum) * 50; step(Math.sign(d), ...args); } }; };
-	// Puts html (drawn before as was) in place of nodes. When only classes changed, it sets them on the nodes there, which stay: a scroll over them goes on
-	const redraw = (parent, nodes, was, html, before) => { const t = document.createElement('template'), all = list => [...list].filter(n => n.nodeType === 1).flatMap(n => [n, ...n.querySelectorAll('*')]), plain = h => h.replace(/ class="[^"]*"/g, '');
-		t.innerHTML = html; const old = all(nodes), now = all(t.content.childNodes); if (plain(was) === plain(html) && old.length === now.length) old.forEach((n, i) => n.setAttribute('class', now[i].getAttribute('class') || '')); else { nodes.forEach(n => n.remove()); parent.insertBefore(t.content, before); } };
-	if ($('#nav-pick')) return picker($('#nav-pick'), $('#nav-pick-form')); else if ($('#nav-tabs')) return tabBar($('#nav-tabs'));
-	const app = $('#nav-app'); if (!app) return setTimeout(start, 30); // the HTML may arrive after this script
-	let sectionsSent = null, state = null, results = null, shownCurrent = -1, shown = ['', ''], chosen = null, typing = null, searched = '', edited = false, anchor = null, dragged = null, errorsShown = 0;
-	const selected = new Set(); // selected notes, as in Joplin's note list: the open one, or several picked with Ctrl/Cmd or Shift
-	// noteId -> unfolded headings (all folded at first; those of the last 500 notes); folded sections
-	const openHeadings = new Map(), closedSections = new Set(['tags']), unfolded = () => { if (!openHeadings.has(state.noteId)) openHeadings.set(state.noteId, new Set()).size > 500 && openHeadings.delete(openHeadings.keys().next().value); return openHeadings.get(state.noteId); };
+/* global webviewApi */ // JLIDE's views: the side panel, the tab bar and the pickers. They draw the plugin's state (index.ts) and send it what is done
+import { button, clamp, esc, mac, row as baseRow, stepKeys, wheelSteps, wrap } from './shared';
+globalThis.exports = {}; // the built file ends by setting exports, which web pages lack
 
-	// One line of the outline, tree or search results. twisty: 'down', 'right', '' (blank) or null (none).
-	// dir="auto" shows right-to-left titles the right way round, while arrows and icons stay on the left.
-	const row = (action, id, depth, twisty, icon, label, extra = '', sub = '', buttons = '') =>
-		`<div class="nav-row ${extra}" tabindex="-1"${action === 'open' || movable(id) ? ' draggable="true"' : ''} data-action="${action}" data-id="${esc(id)}" style="--depth:${depth}" title="${esc(label)}">${
-			twisty === null ? '' : `<span class="nav-twisty"${action === 'jump' && twisty ? ` data-action="fold" data-id="${id}"` : ''}>${twisty ? `<i class="fas fa-caret-${twisty}"></i>` : ''}</span>`
-		}${icon.startsWith('<') ? icon : icon ? `<i class="${icon} nav-icon"></i>` : ''}<span class="nav-label" dir="auto">${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ''}</span>${buttons}</div>`;
-	const isCurrent = id => (selected.size ? selected.has(id) : id === state.noteId), noteRow = (n, depth, sub) => row('open', n.id, depth, null, n.is_todo ? `far fa-${n.todo_completed ? 'check-' : ''}square` : 'far fa-file-alt',
-		n.title, `${isCurrent(n.id) ? 'nav-current' : ''} ${n.deleted_time ? 'nav-trashed' : ''}`, sub);
-	// A button, its shortcut in its tooltip
-	const key = action => (state?.keys?.[action] ? ` (${esc(state.keys[action])})` : ''), button = (action, icon, title) => `<button data-action="${action}" title="${title}${key(action)}"><i class="fas fa-${icon}"></i></button>`;
-	// A section's tooltip: its shortcuts (those that can be changed, as set now)
-	const sectionTip = name => { const k = (cmd, what) => (state?.keys?.[cmd] ? [`${state.keys[cmd]}: ${what}`] : []), mac = /Mac/.test(navigator.platform), alt = mac ? 'Ctrl+Option' : 'Ctrl+Alt', fold = mac ? 'Cmd+Option' : 'Ctrl+Shift', cmd = mac ? 'Cmd' : 'Ctrl';
-		return ({ outline: [...k('jlide.toggleOutline', 'fold or unfold this section'), ...k('jlide.foldHeadings', 'fold or unfold all headings'), ...k('jlide.gotoHeading', 'go to a heading'), ...k('jlide.previousHeading', 'previous heading'), ...k('jlide.nextHeading', 'next heading'), `${alt}+scroll (panel, tabs, editor): previous or next heading`, `Editor: ${fold}+[ or ] fold or unfold, ${fold}+/ either, ${alt}+[ or ] all`],
-			notes: [...k('jlide.toggleNotes', 'fold or unfold this section'), ...k('jlide.foldNotebooks', 'fold or unfold all notebooks'), ...k('jlide.gotoNote', 'go to a note'), ...k('jlide.previousNote', 'previous note'), ...k('jlide.nextNote', 'next note'), `${alt}+Shift+scroll (panel, tabs, editor): previous or next note`, `↑ ↓, ← → or ${fold}+/, Enter: move, fold, open`, `${cmd} or Shift+click, ${cmd}+A: select`, 'Delete: trash (Shift: for good) · F2: rename · Space: tick'], tags: [...k('setTags', 'tags of the open note'), 'F2: rename a tag'] }[name] || []).join('\n'); };
-	const section = (name, content, buttons = '') => `<div class="nav-row nav-section${closedSections.has(name) ? ' nav-closed' : ''}" tabindex="-1" data-action="section" data-id="${name}" title="${esc(sectionTip(name))}"><span class="nav-twisty">
-		<i class="fas fa-caret-${closedSections.has(name) ? 'right' : 'down'}"></i></span>${name}<span class="nav-buttons">${buttons}</span></div>${closedSections.has(name) ? '' : content() || '<span class="nav-empty">None</span>'}`;
-	app.innerHTML = `<div class="nav-top"><input class="nav-search" placeholder="Search" spellcheck="false">${button('clearSearch', 'times', 'Clear search (Esc)')}${button('synchronize', 'sync-alt', 'Synchronize')}${button('menu', 'bars', 'View')}</div>
-		<div class="nav-menu" hidden></div><div class="nav-log" hidden>${button('closeLog', 'times', 'Close')}<pre></pre></div><div class="nav-body"></div>`;
-	const input = $('.nav-search', app), logBox = $('.nav-log', app), body = $('.nav-body', app), menu = $('.nav-menu', app);
-	// The ☰ menu: Joplin's menu bar (not on macOS), this panel, the note's bars, the tab bar and how many tabs; drawn as it opens
-	const menuHtml = () => [!/Mac/.test(navigator.platform) && ['toggleMenuBar', 'bars', 'Menu bar', "Show or hide Joplin's menu bar"], ['jlide.toggle', 'eye-slash', 'Hide panel', 'Hide this panel'], ['jlide.bars', 'compress', 'Note bars', "The note's title, details and toolbar", !state.hideBars],
-		['jlide.lineNumbers', 'sort-numeric-down', 'Line numbers', 'In the Markdown editor', state.lineNumbers],
-		['jlide.reopenTab', 'undo', 'Reopen closed tab', 'Most recent first'], ['jlide.tabBar', ['window-restore', 'window-maximize', 'window-close'][state.tabBar] || 'window-restore', `Tabs: ${['2+', 'always', 'never'][state.tabBar] || '2+'}`, 'Show the tab bar: with 2+ tabs, always or never'], ['tabLimit', 'list-ol', `Max tabs: ${state.tabLimit || 10}`, 'How many tabs can be open']].filter(Boolean).map(([action, icon, label, title, on]) => `<button data-action="${action}" title="${esc(title)}${key(action)}"><i class="fas fa-${icon}"></i>${esc(label)}${on ? '<i class="fas fa-check nav-on"></i>' : ''}</button>`).join('');
+const $ = (selector, root = document) => root.querySelector(selector), $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const send = (type, ...args) => webviewApi.postMessage({ type, args }), command = (...args) => send('command', ...args), openNote = id => send('open', id);
+const onWheel = (element, plain) => element.addEventListener('wheel', wheelSteps(name => command(`jlide.${name}`), plain), { passive: false });
+const state = {};
 
-	function outlineHtml() { const h = state.headings, open = openHeadings.get(state.noteId) || new Set(), top = h.reduce((least, x) => Math.min(least, x.level), 6); // (no spread: a note may have 200,000 headings)
-		let html = '', folded = null; // a folded heading, whose children are skipped
-		h.forEach((x, i) => { if (folded && x.level > folded.level) return; // skipped
-			const hasChildren = h[i + 1]?.level > x.level, end = () => h.findIndex((y, j) => j > i && y.level <= x.level); // (looked for only when folded)
-			folded = hasChildren && !open.has(i) ? x : null; // a folded heading is highlighted for its hidden children too
-			const current = state.current === i || (folded && state.current > i && (end() < 0 || state.current < end()));
-			html += row('jump', i, x.level - top, hasChildren ? (folded ? 'right' : 'down') : '', '', x.text, `${x.level === top ? 'nav-strong' : ''} ${current ? 'nav-current' : ''}`);
+/** A command's name and its shortcut, as set now */
+const tip = name => { const { label, key } = state.commands[name]; return label[0].toUpperCase() + label.slice(1) + (key ? ` (${key})` : ''); };
+
+/** For an up or down arrow key: the item before or after one, round the ends */
+function arrow(e, items, item) {
+	const by = { ArrowUp: -1, ArrowDown: 1 }[e.key];
+	if (by) e.preventDefault();
+	return by && items[wrap(items.indexOf(item), by, items.length)];
+}
+
+/** Dragging in box: what(element) is what is dragged; over(e, dragged) where it would land, if it can: { target, mark: its class meanwhile }; drop(dragged, place) */
+function onDrag(box, what, over, drop) {
+	let dragged = null, place = null;
+	const at = to => { place?.target.classList.remove(place.mark); place = to; place?.target.classList.add(place.mark); };
+	box.addEventListener('dragstart', e => { dragged = what(e.target); });
+	box.addEventListener('dragover', e => { at(dragged && e.target.closest ? over(e, dragged) : null); if (place) e.preventDefault(); });
+	box.addEventListener('drop', () => place && drop(dragged, place));
+	box.addEventListener('dragend', () => { at(null); dragged = null; });
+}
+
+/** Puts rows (HTML, one element each) in box, drawing only those that changed; a row whose classes alone changed stays, so a scroll over it goes on */
+function draw(box, rows) {
+	const was = box.rows || [], same = Math.min(was.length, rows.length), CLASS = /class="([^"]*)"(?: aria-selected="(\w+)")?/;
+	let start = 0, end = 0;
+	while (start < same && was[start] === rows[start]) start++;
+	while (end < same - start && was[was.length - 1 - end] === rows[rows.length - 1 - end]) end++;
+	const old = [...box.children].slice(start, was.length - end), before = was.slice(start, was.length - end), now = rows.slice(start, rows.length - end);
+	box.rows = rows;
+	if (old.length !== now.length) {
+		old.forEach(row => row.remove());
+		if (box.children[start]) box.children[start].insertAdjacentHTML('beforebegin', now.join(''));
+		else box.insertAdjacentHTML('beforeend', now.join(''));
+	} else old.forEach((row, i) => {
+		const [, classes, selected] = CLASS.exec(now[i]);
+		if (before[i].replace(CLASS, '') !== now[i].replace(CLASS, '')) row.outerHTML = now[i];
+		else { row.className = classes; if (selected) row.setAttribute('aria-selected', selected); }
+	});
+}
+
+function sidePanel(app) {
+	let results = null, searched = '', typing = 0; // the search: notes, or an error's text
+	let chosen = null, anchor = null; // the notebook, tag or trash last clicked; where a range starts
+	let edited = false, shownCurrent = -1, shownError = 0;
+	const selected = new Set(); // several notes picked with Ctrl/Cmd or Shift; else empty, or the open one
+	const local = name => button(`data-action="${name}"`, 'times', name === 'closeLog' ? 'Close' : 'Clear search (Esc)');
+	/** A command's button; with text, an item of the menu (`on`: its tick, if it has one) */
+	const action = (name, icon, text, on) => button(`data-action="${name}"${text ? ` role="menuitem${on === undefined ? '' : `checkbox" aria-checked="${!!on}`}"` : ''}`, icon, tip(name),
+		text && esc(text) + (on ? '<i class="fas fa-check nav-on" aria-hidden="true"></i>' : ''));
+	app.innerHTML = `<div class="nav-top"><input class="nav-search" placeholder="Search" aria-label="Search all notes" spellcheck="false">${local('clearSearch')}${action('synchronize', 'sync-alt')}${
+		button('data-action="menu" aria-haspopup="menu" aria-expanded="false"', 'bars', tip('jlide.menu'))}</div><div class="nav-menu" role="menu" hidden></div><div class="nav-log" role="alert" hidden>${local('closeLog')}<pre></pre></div>
+		<div class="nav-body" role="tree" aria-label="Outline, notes and tags"><div class="nav-head"></div><div class="nav-outline"></div><div class="nav-lower"></div></div>`;
+	app.classList.toggle('nav-mobile', state.mobile);
+	const [input, menu, log, body, head, outline, lower, sync] = ['.nav-search', '.nav-menu', '.nav-log', '.nav-body', '.nav-head', '.nav-outline', '.nav-lower', '[data-action=synchronize]'].map(s => $(s, app));
+
+	// ---- Rows, as HTML
+
+	const empty = text => `<span class="nav-empty">${text}</span>`, isFolder = id => /^(folders|trash)\//.test(id), isClosed = name => state.sections.includes(name);
+	/** twisty: 'down', 'right', '' (blank) or null (none); it and the icon stay on the left of right-to-left titles */
+	const row = (kind, id, depth, twisty, icon, label, { buttons = '', ...more } = {}) =>
+		baseRow(`role="treeitem" aria-level="${depth + 1}"${twisty ? ` aria-expanded="${twisty === 'down'}"` : ''} tabindex="-1" ${kind === 'open' || isFolder(id) ? 'draggable="true" ' : ''}data-action="${kind}" data-id="${esc(id)}"`, depth, label, { ...more, after: buttons, before: `${
+			twisty === null ? '' : `<span class="nav-twisty"${kind === 'jump' && twisty ? ` data-action="fold" data-id="${id}"` : ''}>${twisty && `<i class="fas fa-caret-${twisty}" aria-hidden="true"></i>`}</span>`}${
+			icon.startsWith('<') ? icon : icon && `<i class="${icon} nav-icon" aria-hidden="true"></i>`}` });
+
+	const isCurrent = id => (selected.size ? selected.has(id) : id === state.noteId);
+	const noteRow = (n, depth, sub) => row('open', n.id, depth, null, n.is_todo ? `far fa-${n.todo_completed ? 'check-' : ''}square` : 'far fa-file-alt', n.title,
+		{ sub, classes: `${isCurrent(n.id) ? 'nav-current' : ''} ${n.deleted_time ? 'nav-trashed' : ''}` });
+
+	const editorKeys = mac ? 'Cmd+Option' : 'Ctrl+Shift', selectKey = mac ? 'Cmd' : 'Ctrl';
+	const tips = { // a section's shortcuts: its commands', then the fixed ones
+		outline: [['jlide.toggleOutline', 'jlide.foldHeadings', 'jlide.gotoHeading', 'jlide.previousHeading', 'jlide.nextHeading'],
+			`${stepKeys}+scroll (panel, tabs, editor): previous or next heading`, `Editor: ${editorKeys}+[ or ] fold or unfold, ${editorKeys}+/ either, ${stepKeys}+[ or ] all`],
+		notes: [['jlide.toggleNotes', 'jlide.foldNotebooks', 'jlide.gotoNote', 'jlide.previousNote', 'jlide.nextNote'],
+			`${stepKeys}+Shift+scroll (panel, tabs, editor): previous or next note`, `↑ ↓, ← → or ${editorKeys}+/, Enter: move, fold, open`,
+			`${selectKey} or Shift+click, ${selectKey}+A: select`, 'Delete: trash (Shift: for good) · F2: rename · Space: tick'],
+		tags: [['jlide.toggleTags', 'setTags'], 'F2: rename a tag'],
+	};
+	const section = (name, buttons, rows) => {
+		const [names, ...fixed] = tips[name], keys = names.map(c => state.commands[c]).filter(c => c.key).map(c => `${c.key}: ${c.label}`), closed = isClosed(name);
+		return [row('section', name, 0, closed ? 'right' : 'down', '', name, { title: [...keys, ...fixed].join('\n'), classes: `nav-section ${closed ? 'nav-closed' : ''}`, buttons: `<span class="nav-buttons">${buttons}</span>` }),
+			...(closed ? [] : rows())];
+	};
+	const orNone = rows => (rows.length ? rows : [empty('None')]);
+
+	function headingRows() {
+		const { headings, current } = state, open = new Set(state.unfolded), shown = [];
+		let folded = 7, marked = -1; // folded: the depth of a folded heading, whose children are skipped; marked: the current heading, or the folded one it is in
+		headings.forEach((h, i) => {
+			if (h.depth > folded) return;
+			const isParent = headings[i + 1]?.depth > h.depth;
+			folded = isParent && !open.has(i) ? h.depth : 7;
+			if (i <= current) marked = i;
+			shown.push([h, i, isParent && (folded < 7 ? 'right' : 'down')]);
 		});
-		return `<div class="nav-outline" style="${state.outlineShare ? `height:${state.outlineShare / 10}vh;max-height:none` : ''}">${html || '<span class="nav-empty">None</span>'}</div>`; // its size kept when empty
+		return orNone(shown.map(([h, i, twisty]) => row('jump', i, h.depth, twisty || '', '', h.text, { classes: `${h.depth ? '' : 'nav-strong'} ${i === marked ? 'nav-current' : ''}` })));
 	}
-	const group = (key, depth, icon, title, children = () => '', buttons = '') => { // a notebook, tag or the trash, and its contents when it is open
-		const isOpen = state.open.includes(key); return row('toggle', key, depth, isOpen ? 'down' : 'right', icon + (isOpen && icon === 'fas fa-folder' ? '-open' : ''), title, key === chosen ? 'nav-current' : '', '', buttons)
-			+ (isOpen ? children() + (state.notes[key] || []).map(n => noteRow(n, depth + 1)).join('') : ''); };
-	const folderIcon = f => { try { const i = JSON.parse(f.icon); return i.type === 1 && i.emoji ? `<span class="nav-icon">${esc(i.emoji)}</span>` : i.type === 2 && i.dataUrl.length < 1e6 && /^data:image\/[\w.+-]+;base64,[\w+/=]+$/.test(i.dataUrl) ? `<img class="nav-icon" src="${i.dataUrl}">`
-		: i.type === 3 && /^fa[srb] fa-[a-z0-9-]+$/.test(i.name) ? `<i class="${i.name} nav-icon"></i>` : 'fas fa-folder'; } catch { return 'fas fa-folder'; } }; // the notebook's icon, as chosen in Joplin: an emoji, a picture or an icon
-	const childrenOf = folders => { const ids = new Set(folders.map(f => f.id)), kids = new Map(); for (const f of folders) { const p = ids.has(f.parent_id) ? f.parent_id : ''; kids.get(p)?.push(f) ?? kids.set(p, [f]); } return kids; }; // parent id -> notebooks, in order ("": the top)
-	const treeHtml = (folders, prefix, parentId, depth, kids = childrenOf(folders)) => (kids.get(parentId) || []) // (kids: once per tree)
-		.map(f => group(`${prefix}/${f.id}`, depth, folderIcon(f), f.title, () => treeHtml(folders, prefix, f.id, depth + 1, kids))).join(''); // notebooks, or deleted ones in the trash
 
-	// What scrolls below the outline: the search results, or notebooks with the trash, and tags
-	const rowsOf = html => html.split(/(?=<div class="nav-row|<span class="nav-empty)/).filter(Boolean); // one per row: rows hold no other rows
-	const lowerHtml = () => `${results ? (results.error || !results.length ? `<span class="nav-empty">${results.error || 'No notes found'}</span>` : results.map(n => noteRow(n, 0, state.folders.find(f => f.id === n.parent_id)?.title)).join(''))
-		: section('notes', () => treeHtml(state.folders, 'folders', '', 0)
-			+ group('trash', 0, 'fas fa-trash', 'Trash', () => treeHtml(state.trashFolders, 'trash', '', 1), button('jlide.clean', 'broom', 'Delete unused attachments') + button('emptyTrash', 'dumpster', 'Empty trash')), button('newFolder', 'folder-plus', 'New notebook') + button('newNote', 'plus', 'New note, in the open note\'s notebook'))
-			+ section('tags', () => state.tags.map(t => group(`tags/${t.id}`, 0, 'fas fa-tag', t.title)).join(''), button('setTags', 'tags', 'Tags of the open note'))}`; // in .nav-lower: notes and tags scroll on their own
-	// onlyOutline: the heading at the cursor changed (redrawing hundreds of notes takes long). Folded sections: as saved, at first; then saved when they change
-	function render(onlyOutline = false) { if (sectionsSent === null && state.closed) { closedSections.clear(); state.closed.forEach(c => closedSections.add(c)); } const folded = [...closedSections].join(); if (sectionsSent !== null && folded !== sectionsSent) send({ type: 'sections', closed: [...closedSections] }); sectionsSent = folded;
-		const focused = body.contains(document.activeElement) && document.activeElement.dataset; // keep the keyboard focus on its row
-		const outlineScroll = $('.nav-outline', app)?.scrollTop; app.classList.toggle('nav-mobile', !!state.mobile); app.classList.toggle('nav-wide-outline', !results && closedSections.has('notes') && !closedSections.has('outline')); // nav-mobile: hides what Android lacks
-		// Only the parts whose HTML changed are drawn again (redrawing thousands of rows takes long): the outline, or what scrolls below it
-		const top = results ? '' : section('outline', outlineHtml, button('jlide.gotoHeading', 'heading', 'Jump to a heading') + button('jlide.gotoNote', 'file-alt', 'Jump to a note')), lower = onlyOutline ? null : lowerHtml();
-		// Below the outline, only the rows that changed: those between the unchanged ones at the start and at the end
-		const box = $('.nav-lower', body) || (body.innerHTML = '<div class="nav-lower"></div>', shown = ['', ''], body.firstChild);
-		if (!onlyOutline && lower !== shown[1]) { const was = rowsOf(shown[1]), now = rowsOf(lower), same = Math.min(was.length, now.length); let a = 0, b = 0; while (a < same && was[a] === now[a]) a++; while (b < same - a && was[was.length - 1 - b] === now[now.length - 1 - b]) b++;
-			if (box.children.length !== was.length) box.innerHTML = now.join(''); else redraw(box, [...box.children].slice(a, was.length - b), was.slice(a, was.length - b).join(''), now.slice(a, now.length - b).join(''), box.children[was.length - b] || null); shown[1] = lower; }
-		if (top !== shown[0]) { const nodes = [...body.childNodes]; redraw(body, nodes.slice(0, nodes.indexOf(box)), shown[0], top, box); shown[0] = top; }
-		if (focused) $(`.nav-row[data-action="${focused.action}"][data-id="${CSS.escape(focused.id)}"]`, body)?.focus({ preventScroll: true });
-		const outline = $('.nav-outline', app); if (outline) outline.scrollTop = outlineScroll; // keep its scroll, but follow the cursor
-		if (state.current !== shownCurrent) { if (outline) $('.nav-current', outline)?.scrollIntoView({ block: 'nearest' }); shownCurrent = state.current; }
-		const s = state.sync, time = s.time && new Date(s.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), sync = $('[data-action="synchronize"]', app);
-		// the sync button's colour tells how the last sync went: green, red (errors) or plain (none yet)
-		sync.className = s.running || !time ? '' : s.errors ? 'nav-bad' : 'nav-ok'; $('i', sync).classList.toggle('fa-spin', s.running);
-		$('[data-action="menu"]', app).title = `View${key('jlide.menu')}`; sync.title = s.running ? 'Synchronizing...' : `Synchronize${key('synchronize')}: ${!time ? 'none yet' : `last sync at ${time}${s.errors ? ', with errors' : ''}`}`;
-		if (!s.errors || s.running) logBox.hidden = true; else if (s.time !== errorsShown) { errorsShown = s.time; send({ type: 'syncError' }).catch(() => 'The sync had errors: see Joplin\'s log').then(t => { $('pre', logBox).textContent = t; logBox.hidden = false; }); } // once per failed sync
+	/** A notebook, tag or the trash, and its contents when it is open */
+	const group = (key, depth, icon, title, children = () => [], buttons = '') => {
+		const open = state.open.includes(key);
+		return [row('toggle', key, depth, open ? 'down' : 'right', icon + (open && icon === 'fas fa-folder' ? '-open' : ''), title, { classes: key === chosen ? 'nav-current' : '', buttons }),
+			...(open ? [...children(), ...(state.notes[key] || []).map(n => noteRow(n, depth + 1))] : [])];
+	};
+	/** A notebook's icon, as chosen in Joplin: an emoji, a picture or an icon */
+	const folderIcon = folder => {
+		try {
+			const { type, emoji, dataUrl, name } = JSON.parse(folder.icon);
+			if (type === 1 && emoji) return `<span class="nav-icon">${esc(emoji)}</span>`;
+			if (type === 2 && dataUrl.length < 1e6 && /^data:image\/[\w.+-]+;base64,[\w+/=]+$/.test(dataUrl)) return `<img class="nav-icon" alt="" src="${dataUrl}">`;
+			if (type === 3 && /^fa[srb] fa-[a-z0-9-]+$/.test(name)) return name;
+		} catch { /* none */ }
+		return 'fas fa-folder';
+	};
+	/** Notebooks, or deleted ones in the trash. Those whose parent is not listed are at the top */
+	function tree(folders, prefix, depth) {
+		const ids = new Set(folders.map(f => f.id)), kids = new Map();
+		for (const f of folders) { const parent = ids.has(f.parent_id) ? f.parent_id : ''; kids.set(parent, kids.get(parent) || []).get(parent).push(f); }
+		const under = (parent, at) => (kids.get(parent) || []).flatMap(f => group(`${prefix}/${f.id}`, at, folderIcon(f), f.title, () => under(f.id, at + 1)));
+		return under('', depth);
 	}
-	input.addEventListener('input', () => { clearTimeout(typing); typing = setTimeout(async () => { // search as you type, once typing pauses: a slower, older search must not replace a newer one
-		const query = input.value, found = query.trim() ? await send({ type: 'search', query: query.slice(0, 1000) }).catch(() => ({ error: 'Invalid search' })) : null;
-		if (query === input.value) { results = found; searched = query; render(); } }, 150); });
+	const resultRows = () => (results.length && typeof results !== 'string' ? results.map(n => noteRow(n, 0, state.folders.find(f => f.id === n.parent_id)?.title)) : [empty(esc(results.length ? results : 'No notes found'))]);
+	const lowerRows = () => [
+		...section('notes', action('newFolder', 'folder-plus') + action('newNote', 'plus'), () => [...tree(state.folders, 'folders', 0),
+			...group('trash', 0, 'fas fa-trash', 'Trash', () => tree(state.trashFolders, 'trash', 1), action('jlide.clean', 'broom') + action('emptyTrash', 'dumpster'))]),
+		...section('tags', action('setTags', 'tags'), () => orNone(state.tags.flatMap(t => group(`tags/${t.id}`, 0, 'fas fa-tag', t.title))))];
+
+	// ---- Drawing
+
+	/** all: false when the notes and tags did not change (listing thousands of notes takes long) */
+	function render(all = true) {
+		const focused = body.contains(document.activeElement) && document.activeElement.dataset, showOutline = !results && !isClosed('outline');
+		draw(head, results ? [] : section('outline', action('jlide.gotoHeading', 'heading') + action('jlide.gotoNote', 'file-alt'), () => []));
+		outline.hidden = !showOutline;
+		draw(outline, showOutline ? headingRows() : []);
+		if (all) draw(lower, results ? resultRows() : lowerRows());
+		app.classList.toggle('nav-wide-outline', showOutline && isClosed('notes'));
+		if (focused?.id && !body.contains(document.activeElement)) $(`.nav-row[data-action="${focused.action}"][data-id="${CSS.escape(focused.id)}"]`, body)?.focus({ preventScroll: true }); // its row was drawn again
+		if (state.current !== shownCurrent) { shownCurrent = state.current; $('.nav-current', outline)?.scrollIntoView({ block: 'nearest' }); }
+	}
+	/** The outline's height: a share of the panel's, once its corner was dragged */
+	const sizeOutline = () => { outline.style.cssText = state.outlineShare ? `height: ${state.outlineShare / 10}vh; max-height: none` : ''; };
+	/** The sync button: green after a good sync, red after one with errors, whose details show once */
+	function renderSync() {
+		const { running, time, errors } = state.sync, last = time ? `last sync at ${new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}${errors ? ', with errors' : ''}` : 'none yet';
+		sync.className = running || !time ? '' : errors ? 'nav-bad' : 'nav-ok';
+		$('i', sync).classList.toggle('fa-spin', running);
+		sync.title = running ? 'Synchronizing...' : `${tip('synchronize')}: ${last}`;
+		if (!errors || running) log.hidden = true;
+		else if (time !== shownError) { shownError = time; send('syncError').then(text => { $('pre', log).textContent = text || 'The sync had errors: see Joplin\'s log'; log.hidden = false; }); }
+	}
+	/** Joplin's menu bar (not on macOS), this panel, the note's bars, line numbers and tabs: drawn as it opens */
+	const showMenu = on => { menu.hidden = !on; $('[data-action=menu]', app).setAttribute('aria-expanded', on); };
+	function toggleMenu(focus) {
+		showMenu(menu.hidden);
+		if (menu.hidden) return;
+		menu.innerHTML = [...(mac ? [] : [['toggleMenuBar', 'bars', 'Menu bar']]), ['jlide.toggle', 'eye-slash', 'Hide panel'], ['jlide.bars', 'compress', 'Note bars', !state.hideBars],
+			['jlide.lineNumbers', 'sort-numeric-down', 'Line numbers', state.lineNumbers], ['jlide.reopenTab', 'undo', 'Reopen closed tab'],
+			['jlide.tabBar', ['window-restore', 'window-maximize', 'window-close'][state.tabBar], `Tabs: ${['2+', 'always', 'never'][state.tabBar]}`], ['jlide.tabLimit', 'list-ol', `Max tabs: ${state.tabLimit}`]].map(item => action(...item)).join('');
+		if (focus) $('button', menu).focus();
+	}
+
+	// ---- Search: as you type, once typing pauses; a slower, older search does not replace a newer one
+
+	async function search() {
+		const query = input.value, found = query.trim() ? await send('search', query) : null;
+		if (query === input.value) { results = found; searched = query; render(); }
+	}
+	const clearSearch = () => { input.value = ''; results = null; render(); };
+	input.addEventListener('input', () => { clearTimeout(typing); typing = setTimeout(search, 150); });
 	input.addEventListener('keydown', e => {
-		if (e.key === 'Escape') { input.value = ''; results = null; render(); } else if (e.key === 'ArrowDown') { e.preventDefault(); $('.nav-row', body)?.focus(); } // into the results or the tree
-		if (e.key === 'Enter' && results?.[0] && searched === input.value) openNote(results[0].id); // not an older search's
+		if (e.key === 'Escape') clearSearch();
+		else if (e.key === 'ArrowDown') { e.preventDefault(); $('.nav-row', body)?.focus(); } // into the results or the tree
+		else if (e.key === 'Enter' && results?.[0]?.id && searched === input.value) openNote(results[0].id);
 	});
 
-	// Selecting notes as in Joplin's note list: a plain click (or arrow key) selects one note and opens it; Ctrl/Cmd+click adds or
-	// removes one; Shift+click or Shift+arrows select a range; Ctrl/Cmd+A selects all listed notes; Esc unselects
-	// shownSelection: what Delete and dragging act on, the selected notes still listed (a refresh may have moved some away)
-	const listedNotes = () => [...body.querySelectorAll('.nav-row[data-action="open"]')].map(r => r.dataset.id), shownSelection = () => { const listed = new Set(listedNotes()); return [...selected].filter(x => listed.has(x)); };
-	// Marks the selected rows as a redraw would, but quicker
-	const restyle = () => { for (const r of body.querySelectorAll('.nav-row[data-action="open"], .nav-row[data-action="toggle"]')) r.classList.toggle('nav-current', r.dataset.action === 'open' ? isCurrent(r.dataset.id) : r.dataset.id === chosen); shown[1] = lowerHtml(); };
-	function selectNote(id, e) {
-		if ((e.ctrlKey || e.metaKey || e.shiftKey) && !selected.size) selected.add(anchor = e.from || state.noteId); // starting from one note
-		if (e.ctrlKey || e.metaKey) { flip(selected, id); anchor = id; } else if (e.shiftKey) {
-			const ids = listedNotes(), [from, to] = [ids.indexOf(anchor), ids.indexOf(id)].sort((a, b) => a - b);
-			selected.clear(); ids.slice(from, to + 1).forEach(x => selected.add(x));
-		} else { selected.clear(); selected.add(anchor = id); openNote(id); } restyle();
+	// ---- Selecting notes, as in Joplin's note list: a plain click (or arrow key) selects a note and opens it; Ctrl/Cmd+click adds or removes one;
+	// Shift+click or Shift+arrows select a range; Ctrl/Cmd+A selects all listed notes; Esc unselects
+
+	const listed = () => $$('[data-action=open]', body).map(r => r.dataset.id);
+	/** What Delete and dragging a note act on: the selected notes still listed, if it is one of them */
+	const withSelected = id => (selected.has(id) ? listed().filter(x => selected.has(x)) : [id]);
+	function selectNote(id, { ctrlKey, metaKey, shiftKey, from = state.noteId }) {
+		const add = ctrlKey || metaKey;
+		if ((add || shiftKey) && !selected.size) selected.add(anchor = from); // starting from one note
+		if (add) { selected.delete(id) || selected.add(id); anchor = id; }
+		else if (shiftKey) {
+			const ids = listed(), [first, last] = [ids.indexOf(anchor), ids.indexOf(id)].sort((a, b) => a - b);
+			selected.clear();
+			ids.slice(Math.max(0, first), last + 1).forEach(x => selected.add(x));
+		} else { selected.clear(); selected.add(anchor = id); openNote(id); }
+		render();
 	}
-	// Joplin's note list keys, on any row: arrows, Page Up/Down and Home/End move (and select notes), Left/Right fold and unfold,
-	// Enter opens (on a note: goes to its title), Delete trashes notes, Shift+Delete deletes them for good, Space ticks a to-do
-	body.addEventListener('keydown', e => {
-		const el = e.target.closest('.nav-row'), rows = [...body.querySelectorAll('.nav-row')], i = rows.indexOf(el); if (!el) return;
-		const { action, id } = el.dataset, page = Math.max(1, Math.floor(body.clientHeight / el.offsetHeight) - 1), twisty = $('.nav-twisty i', el);
-		const to = { ArrowUp: i - 1, ArrowDown: i + 1, PageUp: i - page, PageDown: i + page, Home: 0, End: rows.length - 1 }[e.key];
-		if (to !== undefined) { const r = rows[Math.max(0, Math.min(rows.length - 1, to))]; r.focus(); r.scrollIntoView({ block: 'nearest' });
-			if (r.dataset.action === 'open') selectNote(r.dataset.id, { shiftKey: e.shiftKey, from: action === 'open' && id });
-		} else if (twisty && (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || (e.code === 'Slash' && (e.ctrlKey || e.metaKey) && (e.shiftKey || e.altKey)))) { // Ctrl+Shift+/ (Cmd+Option+/): either, as in the editor
-			if (e.code === 'Slash' || twisty.classList.contains('fa-caret-down') !== (e.key === 'ArrowRight')) ($('[data-action="fold"]', el) || el).click();
-		} else if (e.key === 'Enter') action === 'open' ? command('focusElementNoteTitle') : el.click();
-		else if ((action === 'open' || movable(id)) && (e.key === 'Delete' || (e.key === 'Backspace' && e.metaKey))) { // Cmd+Backspace on macOS
-			const ids = action !== 'open' ? [] : selected.has(id) ? shownSelection() : [id], trashed = new Set([...body.querySelectorAll('.nav-trashed')].map(r => r.dataset.id));
-			const forGood = e.shiftKey || (e.altKey && e.metaKey) || id.startsWith('trash/') || (ids.length && ids.every(x => trashed.has(x))); // in the trash, Delete deletes for good: never notes outside it
-			send(action !== 'open' ? { type: 'deleteFolder', id: id.split('/')[1], forGood } // a notebook (the plugin asks first)
-				: { type: 'command', name: forGood ? 'permanentlyDeleteNote' : 'deleteNote', args: [ids] }) // notes (Joplin asks)
-				.then(() => results && input.dispatchEvent(new Event('input'))); // search again
-		} else if (e.key === ' ' && $('.fa-square, .fa-check-square', el)) send({ type: 'toggleTodo', id, done: !$('.fa-check-square', el) }); // to-dos only
-		else if (e.key === 'F2' && action === 'open') openNote(id).then(() => command('focusElementNoteTitle')); // rename a note in its title
-		else if (e.key === 'F2' && /^(folders|tags)\//.test(id)) { id[0] === 'f' ? command('openFolderDialog', { folderId: id.split('/')[1] }) : command('renameTag', id.split('/')[1]); edited = true; } // Joplin's notebook dialog (name and icon) or tag box
-		else if (e.key.toLowerCase() === 'a' && (e.ctrlKey || e.metaKey)) { listedNotes().forEach(x => selected.add(x)); render(); }
-		else if (e.key === 'Escape' && selected.size > 1) { selected.clear(); render(); }
-		else return; e.preventDefault(); });
-	app.addEventListener('click', e => {
-		const el = e.target.closest('[data-action]'), { action, id } = el?.dataset || {}; if (action !== 'menu') menu.hidden = true; // any click closes the menu
-		if (action === 'fold') { flip(unfolded(), +id); render(); } // (unfolded headings of the last 500 notes)
-		else if (action === 'section') { flip(closedSections, id); render(); } // outline, notes, tags
-		else if (action === 'toggle') send({ type: 'toggle', key: id }); else if (action === 'jump') send({ type: 'jump', index: +id }); else if (action === 'open') selectNote(id, e);
-		else if (action === 'menu') { menu.innerHTML = menuHtml(); menu.hidden = !menu.hidden; } else if (action === 'tabLimit') send({ type: 'tabLimit' });
-		else if (action === 'closeLog') logBox.hidden = true; else if (action === 'clearSearch') { input.value = ''; results = null; render(); input.focus(); }
-		else if (action) { command(action); edited ||= action === 'setTags'; } // synchronize, toggleMenuBar, newFolder, newNote, setTags, jlide.*
-	});
-	// Drag notes (the selected ones, if the dragged note is one of them) onto a notebook to move them there; drag a notebook onto
-	// another, or onto the NOTES heading (the top level). dragged: the notes' ids, or a notebook's "folders/<id>"
-	const dropTarget = e => { $('.nav-drop', body)?.classList.remove('nav-drop'); return e?.target.closest?.('.nav-row[data-id^="folders/"], .nav-row[data-id="trash"], .nav-section[data-id="notes"]'); };
-	body.addEventListener('dragstart', e => { const id = e.target.dataset.id; dragged = movable(id) ? id : selected.has(id) ? shownSelection() : [id]; });
-	body.addEventListener('dragover', e => { const t = dropTarget(e); if (t && dragged && (t.dataset.id === 'trash' ? !String(dragged).startsWith('trash/') : typeof dragged === 'string' || t.dataset.id !== 'notes')) { t.classList.add('nav-drop'); e.preventDefault(); } });
-	// Dropped on a notebook or NOTES (to: "", the top level): notes and notebooks move there, out of the trash too; on the Trash: they go to it, after asking
-	body.addEventListener('drop', e => { const t = dropTarget(e), to = t?.dataset.id.slice(8) || '', id = typeof dragged === 'string' && dragged.split('/')[1]; if (!t || !dragged) return;
-		send(t.dataset.id === 'trash' ? (id ? { type: 'deleteFolder', id, forGood: false } : { type: 'command', name: 'deleteNote', args: [dragged] })
-			: !id ? { type: 'moveNotes', ids: dragged, folderId: to } : { type: dragged.startsWith('trash/') ? 'restoreFolder' : 'moveFolder', id, to }); });
-	body.addEventListener('dragend', () => { dropTarget(); dragged = null; });
-	// Scrolling scrolls, as usual; Ctrl+Alt+scroll steps through the headings, and with Shift the notes (in open notebooks)
-	const steps = wheelSteps((by, type) => send({ type, by })); app.addEventListener('wheel', e => { const type = anywhere(e); if (type) steps(e, type); }, { passive: false });
-	// A notebook, tag or the trash clicked or arrowed to is marked as selected, as a note is, until another row is
-	body.addEventListener('focusin', e => { const id = e.target.dataset?.action === 'toggle' ? e.target.dataset.id : null; if (id !== chosen) { chosen = id; restyle(); } });
-	// The menu: ↑ ↓ to move, Enter to choose, Esc to close; a click outside it closes it
-	menu.addEventListener('keydown', e => { const b = [...menu.querySelectorAll('button')], i = b.indexOf(document.activeElement); if (e.key === 'Escape') menu.hidden = true; else if (/^Arrow(Down|Up)$/.test(e.key)) { e.preventDefault(); b[(i + (e.key === 'ArrowDown' ? 1 : b.length - 1)) % b.length].focus(); } }); document.addEventListener('pointerdown', e => { if (!e.target.closest?.('.nav-menu, [data-action="menu"]')) menu.hidden = true; });
-	addEventListener('blur', () => { menu.hidden = true; if (edited) edited = 'away'; }); // Joplin's tags or rename box took the focus...
-	app.addEventListener('mouseover', () => { if (edited === 'away') { edited = false; send({ type: 'reload' }); } }); // ...and we are back
-	app.addEventListener('mouseup', () => { // after dragging the outline's corner (which sets a height in px), keep it as a share of the panel's height
-		const outline = $('.nav-outline', app); if (outline?.style.height.endsWith('px')) { send({ type: 'outlineShare', value: state.outlineShare = Math.round(outline.offsetHeight / innerHeight * 1000) }); render(); }
-	});
-	onMessage(m => {
-		if (m.focusSearch) { input.focus(); input.select(); return; } if (m.toggleMenu && state) { menu.innerHTML = menuHtml(); menu.hidden = !menu.hidden; if (!menu.hidden) $('button', menu).focus(); return; } if (state && /^(outline|notes)$/.test(m.toggleSection)) { flip(closedSections, m.toggleSection); render(); return; } if (state && /^(outline|notes)$/.test(m.foldAll)) { closedSections.delete(m.foldAll); if (m.foldAll === 'notes') send({ type: 'foldNotebooks' }); else { const open = unfolded(); if (open.size) open.clear(); else state.headings.forEach((_, i) => open.add(i)); } render(); return; } // the menu from its shortcut has the keyboard; fold all: headings or notebooks, closed if any is open. Then: only the heading at the cursor, or all
-		if (!m.headings) { if (state) { state.current = m.current; render(true); } return; } if (m.noteId !== state?.noteId) selected.clear(); state = { ...m, notes: m.notes || state?.notes || {} }; render(); }); // a selection ends when another note opens
-	send({ type: 'ready' }).then(s => { if (s) { state = s; render(); } });
 
-	// The tab bar: click a tab to show its note, click its × or middle-click it to close it, drag it onto another tab to move it
-	function tabBar(bar) { let dragged = null, drawn = '';
-		const steps = wheelSteps((by, type) => send({ type, by })); bar.addEventListener('wheel', e => steps(e, anywhere(e) || 'stepTab'), { passive: false }); // scrolling over the tab bar steps through the tabs
-		const tabId = e => e.target.closest?.('[data-id]')?.dataset.id, onTab = (e, close) => { const id = tabId(e); if (id) close ? send({ type: 'closeTab', id }) : openNote(id); };
-		const draw = s => { const html = s.tabs.map(t => `<div class="nav-tab${t.id === s.noteId ? ' nav-current' : ''}" draggable="true" data-id="${esc(t.id)}"
-			title="${esc(t.title)}"><span dir="auto">${esc(t.title || 'Untitled')}</span><i class="fas fa-times" data-close="1" title="Close${s.keys?.['jlide.closeTab'] ? ` (${esc(s.keys['jlide.closeTab'])})` : ''}"></i></div>`).join(''); if (html !== drawn) redraw(bar, [...bar.childNodes], drawn, drawn = html, null); }; // the same tabs: only the marks change
-		bar.addEventListener('click', e => onTab(e, !!e.target.dataset.close)); bar.addEventListener('auxclick', e => e.button === 1 && onTab(e, true)); // middle-click
-		const side = e => { // the tab under the pointer, and whether the drop goes after it (its right half); marks the spot
-			bar.querySelector('.nav-before, .nav-after')?.classList.remove('nav-before', 'nav-after');
-			const tab = e.target.closest?.('[data-id]'), box = tab?.getBoundingClientRect();
-			return tab && tab.dataset.id !== dragged && { tab, after: e.clientX > box.left + box.width / 2 };
-		};
-		bar.addEventListener('dragover', e => { const s = side(e); if (s) { s.tab.classList.add(s.after ? 'nav-after' : 'nav-before'); e.preventDefault(); } });
-		bar.addEventListener('drop', e => { const s = side(e); if (dragged && s) send({ type: 'moveTab', id: dragged, to: s.tab.dataset.id, after: s.after }); });
-		bar.addEventListener('dragstart', e => { dragged = tabId(e); }); bar.addEventListener('dragend', () => { side({ target: bar }); dragged = null; });
-		onMessage(draw); send({ type: 'ready' }).then(s => s && draw(s)); }
-	// The pickers (rows drawn by the plugin): type to filter by text or number (a leading @ is skipped, as in Joplin's @notebook), arrows to choose, Enter, ✓ or click to go.
-	// The choice is sent as it changes: on Android, where Enter and taps cannot close the picker, its OK button then jumps there.
-	function picker(list, form) { const rows = [...list.children], shown = () => rows.filter(r => !r.hidden); let active = null;
-		// The row chosen: marked, and sent (-1: nothing matches the filter)
-		const select = r => { active?.classList.remove('nav-current'); active = r; r?.classList.add('nav-current'); r?.scrollIntoView({ block: 'nearest' }); send({ type: 'pick', index: r ? +r.dataset.id : -1 }); };
-		form.q.addEventListener('input', () => { rows.forEach(r => { r.hidden = !r.textContent.toLowerCase().includes(form.q.value.toLowerCase().replace(/^@/, '')); }); select(shown()[0]); });
-		form.q.addEventListener('keydown', e => { const v = shown(); if (/^Arrow(Down|Up)$/.test(e.key)) { e.preventDefault(); select(v[(v.indexOf(active) + (e.key === 'ArrowDown' ? 1 : v.length - 1)) % v.length]); } });
-		list.addEventListener('click', e => { const r = e.target.closest('[data-id]'); if (r) { select(r); form.requestSubmit(); } });
-		form.addEventListener('submit', e => e.preventDefault()); $('[data-cancel]', form)?.addEventListener('click', () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
-		// (Joplin's own listeners close the picker on desktop: on a submit, and on Esc, which ✕ imitates)
-		select(rows[0]); form.q.focus(); }
+	// ---- Keys, on any row, as in Joplin's note list
+
+	/** Changes notes; a search that is shown is then run again, to show the change */
+	const change = async (...args) => { await send(...args); if (results) search(); };
+	function remove(id, forGood) { // in the trash, for good: never notes outside it. Joplin or the plugin asks first
+		const ids = withSelected(id), trashed = new Set($$('.nav-trashed', body).map(r => r.dataset.id));
+		if (isFolder(id)) change('deleteFolder', id.split('/')[1], forGood || id.startsWith('trash/'));
+		else change('command', forGood || ids.every(x => trashed.has(x)) ? 'permanentlyDeleteNote' : 'deleteNote', ids);
+	}
+	async function rename(id) { // a note in its title; a notebook (and its icon) in Joplin's dialog; a tag in Joplin's box
+		const [kind, itemId] = id.split('/');
+		if (!itemId) { await openNote(id); return command('focusElementNoteTitle'); }
+		edited = true;
+		return kind === 'folders' ? command('openFolderDialog', { folderId: itemId }) : command('renameTag', itemId);
+	}
+	function moveTo(row, from, shiftKey) {
+		row.focus();
+		row.scrollIntoView({ block: 'nearest' });
+		if (row.dataset.action === 'open') selectNote(row.dataset.id, { shiftKey, from });
+	}
+	body.addEventListener('keydown', e => {
+		const el = e.target.closest('.nav-row');
+		if (!el) return;
+		const { action: kind, id } = el.dataset, { key, shiftKey, metaKey, altKey } = e, ctrl = e.ctrlKey || metaKey, isNote = kind === 'open';
+		const rows = $$('.nav-row', body), i = rows.indexOf(el), page = Math.max(1, Math.floor(body.clientHeight / el.offsetHeight) - 1);
+		const to = { ArrowUp: i - 1, ArrowDown: i + 1, PageUp: i - page, PageDown: i + page, Home: 0, End: rows.length - 1 }[key];
+		const twisty = $('.nav-twisty i', el), box = $('.fa-square, .fa-check-square', el), either = e.code === 'Slash' && ctrl && (shiftKey || altKey); // Ctrl+Shift+/, as in the editor
+		if (to !== undefined) moveTo(rows[clamp(to, 0, rows.length - 1)], isNote ? id : undefined, shiftKey);
+		else if (twisty && (either || key === 'ArrowLeft' || key === 'ArrowRight')) {
+			if (either || twisty.classList.contains('fa-caret-down') !== (key === 'ArrowRight')) ($('[data-action=fold]', el) || el).click();
+		} else if (key === 'Enter') isNote ? command('focusElementNoteTitle') : el.click();
+		else if ((isNote || isFolder(id)) && (key === 'Delete' || (key === 'Backspace' && metaKey))) remove(id, shiftKey || (altKey && metaKey)); // (Cmd+Backspace on macOS)
+		else if (key === ' ' && box) change('toggleTodo', id, box.classList.contains('fa-square'));
+		else if (key === 'F2' && (isNote || /^(folders|tags)\//.test(id))) rename(id);
+		else if (key.toLowerCase() === 'a' && ctrl) { listed().forEach(x => selected.add(x)); render(); }
+		else if (key === 'Escape' && selected.size > 1) { selected.clear(); render(); }
+		else return;
+		e.preventDefault();
+	});
+	menu.addEventListener('keydown', e => {
+		if (e.key === 'Escape') { showMenu(false); $('[data-action=menu]', app).focus(); } // back to its button
+		arrow(e, $$('button', menu), document.activeElement)?.focus();
+	});
+
+	// ---- Mouse
+
+	const clicks = {
+		open: selectNote, menu: () => toggleMenu(), closeLog: () => { log.hidden = true; }, clearSearch: () => { clearSearch(); input.focus(); },
+	};
+	app.addEventListener('click', e => {
+		const { action: name, id } = e.target.closest('[data-action]')?.dataset || {};
+		if (name !== 'menu') showMenu(false);
+		if (clicks[name]) clicks[name](id, e);
+		else if (/^(jump|fold|section|toggle)$/.test(name)) send(name, id);
+		else if (name) { command(name); edited ||= name === 'setTags'; }
+	});
+	document.addEventListener('pointerdown', e => { if (!e.target.closest?.('.nav-menu, [data-action=menu]')) showMenu(false); });
+	body.addEventListener('focusin', ({ target: { dataset } }) => { // a notebook, tag or the trash is marked as selected until another row is
+		const id = dataset.action === 'toggle' ? dataset.id : null;
+		if (id !== chosen) { chosen = id; render(); }
+	});
+	// After Joplin's tags or rename box, which takes the focus: once back, read again
+	addEventListener('blur', () => { showMenu(false); if (edited) edited = 'away'; });
+	app.addEventListener('mouseover', () => { if (edited === 'away') { edited = false; send('reload'); } });
+	app.addEventListener('mouseup', () => { // after dragging the outline's corner (which sets a height in px)
+		if (outline.style.height.endsWith('px')) { send('outlineShare', state.outlineShare = Math.round(outline.offsetHeight / innerHeight * 1000)); sizeOutline(); }
+	});
+	onWheel(app);
+
+	// ---- Dragging: notes or a notebook, live or deleted, onto a notebook moves them there, and onto the trash deletes them; a notebook onto the NOTES heading, to the top level
+
+	onDrag(body, ({ dataset: { id } }) => (isFolder(id) ? id : withSelected(id)), (e, dragged) => { // a notebook's "folders/<id>", or notes' IDs
+		const target = e.target.closest('[data-id^="folders/"], [data-id=trash], .nav-section[data-id=notes]'), id = target?.dataset.id, folder = typeof dragged === 'string';
+		return id && (id === 'trash' ? !folder || dragged.startsWith('folders/') : folder || id !== 'notes') ? { target, mark: 'nav-drop' } : null;
+	}, (dragged, { target: { dataset: { id } } }) => {
+		const folder = typeof dragged === 'string' && dragged.split('/')[1], to = id.split('/')[1] || '';
+		if (id === 'trash') folder ? send('deleteFolder', folder) : command('deleteNote', dragged);
+		else folder ? send('moveFolder', folder, to) : send('moveNotes', dragged, to);
+	});
+
+	return {
+		menu: () => toggleMenu(true), search: () => { input.focus(); input.select(); },
+		changed: patch => {
+			if ('noteId' in patch) selected.clear(); // a selection ends when another note opens
+			if ('outlineShare' in patch) sizeOutline();
+			if ('sync' in patch) renderSync();
+			render(Object.keys(patch).some(key => /^(folders|trashFolders|tags|open|notes|noteId|sections)$/.test(key))); // (what the notes and tags show)
+		},
+	};
+}
+
+/** Click a tab to show its note, click its × or middle-click it to close it, drag it onto another to move it, scroll to step through them */
+function tabBar(bar) {
+	const onTab = (e, close) => { const id = e.target.closest('[data-id]')?.dataset.id; if (id) close ? send('closeTab', id) : openNote(id); };
+	bar.addEventListener('click', e => onTab(e, e.target.matches('i')));
+	bar.addEventListener('auxclick', e => e.button === 1 && onTab(e, true));
+	onWheel(bar, 'Tab');
+	onDrag(bar, tab => tab.dataset.id, (e, dragged) => { // it lands after the tab under the pointer if over its right half
+		const target = e.target.closest('[data-id]'), box = target?.getBoundingClientRect();
+		return target && target.dataset.id !== dragged ? { target, mark: e.clientX > box.left + box.width / 2 ? 'nav-after' : 'nav-before' } : null;
+	}, (dragged, { target, mark }) => send('moveTab', dragged, target.dataset.id, mark === 'nav-after'));
+	bar.setAttribute('role', 'tablist');
+	return { changed: () => draw(bar, state.tabs.map(t => `<div class="nav-tab ${t.id === state.noteId ? 'nav-current' : ''}" aria-selected="${t.id === state.noteId}" role="tab" draggable="true" data-id="${esc(t.id)}" title="${esc(t.title)}"><span dir="auto">${
+		esc(t.title || 'Untitled')}</span><i class="fas fa-times" role="button" title="${esc(tip('jlide.closeTab'))}"></i></div>`)) };
+}
+
+/**
+ * The pickers (rows drawn by the plugin): type to filter by text or number (a leading @ is skipped, as in Joplin's @notebook), arrows to choose, Enter, ✓ or click
+ * to go. The choice is sent as it changes: on Android, where Enter and taps cannot close the picker, its OK button then goes there
+ */
+function picker(form) {
+	const list = $('#nav-pick'), rows = [...list.children], shown = () => rows.filter(r => !r.hidden);
+	let active = null;
+	const mark = on => { active?.classList.toggle('nav-current', on); active?.setAttribute('aria-selected', on); };
+	const select = r => {
+		mark(false);
+		active = r;
+		mark(true);
+		r?.scrollIntoView({ block: 'nearest' });
+		send('pick', r ? +r.dataset.id : -1); // -1: nothing matches
+	};
+	form.q.addEventListener('input', () => {
+		const text = form.q.value.toLowerCase().replace(/^@/, '');
+		for (const r of rows) r.hidden = !r.textContent.toLowerCase().includes(text);
+		select(shown()[0]);
+	});
+	form.q.addEventListener('keydown', e => {
+		const next = arrow(e, shown(), active);
+		if (next) select(next);
+	});
+	list.addEventListener('click', e => { const r = e.target.closest('[data-id]'); if (r) { select(r); form.requestSubmit(); } });
+	// On desktop, Joplin's own listeners close the picker: on a submit, and on Esc, which ✕ imitates
+	form.addEventListener('submit', e => e.preventDefault());
+	$('[data-cancel]', form)?.addEventListener('click', () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+	select(rows[0]);
+	form.q.focus();
+}
+
+(async function start() {
+	const app = $('#nav-app'), bar = $('#nav-tabs'), form = $('#nav-pick-form');
+	if (form) return picker(form);
+	if (!app && !bar) return setTimeout(start, 30); // the HTML may arrive after this script
+	let view = null; // messages: what changed in the state (of the notes, the lists that did; null for one that closed), or something to do
+	const early = [], apply = ({ notes = {}, ...patch }) => {
+		Object.assign(state, patch);
+		for (const [key, list] of Object.entries(notes)) if (list) (state.notes ||= {})[key] = list; else delete state.notes?.[key];
+	};
+	webviewApi.onMessage(e => { const { state: patch, act } = e.message || e; if (act) view?.[act]?.(); else if (view) { apply(patch); view.changed(patch); } else early.push(patch); });
+	Object.assign(state, await send('ready'));
+	early.forEach(apply); // what came meanwhile is newer
+	view = app ? sidePanel(app) : tabBar(bar);
+	view.changed(state);
 }());

@@ -1,0 +1,13 @@
+{
+  "name": "jlide-tests",
+  "private": true,
+  "description": "End-to-end tests and benchmarks of the built plugin (../dist)",
+  "scripts": {
+    "test": "node tests.js ../dist",
+    "bench": "node bench.js ../dist && node benchPanel.js ../dist"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0",
+    "puppeteer-core": "^26.3.0"
+  }
+}

@@ -1,291 +1,635 @@
 import joplin from 'api';
-import { ContentScriptType, MenuItem, MenuItemLocation, SettingItemType, ToastType } from 'api/types';
-const uslug = require('@joplin/fork-uslug'), md = new (require('markdown-it'))({ html: true }); // Joplin's slugger and Markdown parser (version 15: 13 is slow on some HTML)
+import { ContentScriptType, MenuItemLocation, SettingItemType, ToastType } from 'api/types';
+import { Heading, headingsOf } from './headings';
+import { button, clamp, esc, mac, remember, row, stepKeys, wrap } from './shared';
+import { CSS, HIDE_BARS, JOPLIN_CSS } from './styles';
 
-// JLIDE (Joplin Lite IDE): outline, search, notebooks, tags and sync in a side panel (panel.js), browser-like tabs, heading and note pickers, and in the
-// Markdown editor, cursor-aware heading keys, folding and extra cursors (cursor.ts). Only Joplin's local API: no network code.
-// Always write the full joplin.x.y path: Joplin's API object remembers partial paths, so keeping joplin.views (say) in a variable breaks it
-const run = (name: string, ...args: any[]) => joplin.commands.execute(name, ...args), missing = (e: any) => e?.httpCode === 404 || /not found/i.test(e?.message), // missing: Joplin's answer for an item that is gone
-	 joplinSetting = (key: string) => joplin.settings.globalValue(key), isId = (x: any) => typeof x === 'string' && x !== '', sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-// To the panel: a message; or, for a command, show the panel first
-const toPanel = (m: any) => joplin.views.panels.postMessage(panel, m), showing = (m: any) => async () => { await joplin.views.panels.show(panel); toPanel(m); };
-const emptyTags = new Set<string>(), ours = new Set<string>(); let jumpedAt = 0, foldersAt = '', // ours: JLIDE's commands; foldersAt: the notebook changed last, as last read
-	 changeCursor = '', cleaning: Promise<any> = null, panel = '', tabBar = '', picker = '', asker = '', picked = -1, savedTabs = '', pushed = '', pushedNotes = '', noteLoads = 0, mobile = false, cssWrites: Promise<any> = Promise.resolve(), closedTabs: string[] = [], sorting: Record<string, any> = {}, tabsShown: boolean = null, dialogOpen = false, refreshing: Promise<any> = null, again = false; // closedTabs: most recent last. Android: no tab bar, menus or window styles
-const state = { folders: [] as any[], trashFolders: [] as any[], tags: [] as any[], open: [] as string[], notes: {} as Record<string, any[]>, // open: "folders/<id>", "tags/<id>", "trash", "trash/<id>"
-	mobile, noteId: '', headings: [] as any[], current: -1, // current: the heading at the editor's cursor, or the last one jumped to
-	outlineShare: 0, hideBars: false, lineNumbers: false, closed: ['tags'], tabBar: 0, tabLimit: 10, keys: {} as Record<string, string>, sync: { running: false, time: 0, errors: false }, tabs: [] as { id: string, title: string }[], };
-const push = () => { const notes = JSON.stringify(state.notes), json = JSON.stringify({ ...state, notes: null }); if (json === pushed && notes === pushedNotes) return; // the notes only when they changed (thousands, on each note switch)
-	toPanel(notes === pushedNotes ? { ...state, notes: null } : state); pushed = json; pushedNotes = notes; if (tabBar) joplin.views.panels.postMessage(tabBar, { tabs: state.tabs, noteId: state.noteId, keys: state.keys }); const showTabs = [state.tabs.length > 1, true, false][state.tabBar] ?? true; if (tabBar && showTabs !== tabsShown) joplin.views.panels.show(tabBar, tabsShown = showTabs); }; // the tab bar: when there are two tabs or more, always or never // if changed
-// Styles of the side panel, tab bar and pickers. Colours come from Joplin's theme, so light and dark both work.
-const CSS = `
-html, body { height: 100%; overflow: hidden; } [hidden] { display: none !important; } .nav-ok { color: var(--joplin-color-correct); } .nav-bad { color: var(--joplin-color-error); }
-::-webkit-scrollbar { width: 7px; height: 7px; } ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: none; } ::-webkit-scrollbar-track:hover { background: rgba(0, 0, 0, .1); } /* Joplin's own */
-::-webkit-scrollbar-thumb { border-radius: 4.9px; background: var(--joplin-scrollbar-thumb-color); } ::-webkit-scrollbar-thumb:hover { background: var(--joplin-scrollbar-thumb-color-hover); } ::-webkit-resizer { background: linear-gradient(135deg, transparent 55%, var(--faded) 55% 62%, transparent 62% 75%, var(--faded) 75% 82%, transparent 82%); }
-#nav-app, #nav-pick-form, #nav-tabs { position: fixed; inset: 0; display: flex; flex-direction: column; user-select: none; line-height: 1.3;
-	color: var(--joplin-color); font: var(--joplin-font-size) var(--joplin-font-family); /* Joplin's interface font */ --faded: var(--joplin-color-faded);
-	--line: var(--joplin-divider-color); --accent: var(--joplin-color4); --hover: var(--joplin-background-color-hover3); --icon: var(--joplin-icon-color); } button { flex: none; padding: 1px 2px; border: 0; background: none; color: var(--icon); font-size: 12px !important; cursor: pointer; } .nav-row:hover, button:hover { background: var(--hover); border-radius: 3px; } button:focus:not(:focus-visible) { outline: none; } /* no focus ring after a click */ .nav-row:hover button:hover { background: color-mix(in srgb, var(--hover), var(--joplin-color) 12%); }
-.nav-top { display: flex; align-items: center; gap: 0; padding: 3px 1px; } button i.fas { display: inline-block; width: 13px; text-align: center; } ${Object.entries({ 8.75: 'eye-slash broom tags', 9.5: 'dumpster', 10.5: 'compress', 11: 'window-restore window-maximize window-close folder-plus check list-ol file-alt', 11.25: 'sync-alt', 11.5: 'times', 11.75: 'heading', 12.5: 'bars expand plus' }).map(([px, icons]) => `button :is(${icons.split(' ').map(i => `.fa-${i}`)}) { font-size: ${px}px; }`).join(' ')} /* every icon drawn about 11px across (in Joplin's Font Awesome 5), in a box of the same width */ #nav-app { font-size: calc(var(--joplin-font-size) * 1.0833); } /* as Joplin's sidebar */
-.nav-search { box-sizing: border-box; flex: 1; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid color-mix(in srgb, var(--joplin-color3) 60%, transparent); /* like Joplin's search */
-	border-radius: 3px; outline: none; background: none; color: inherit; font: inherit; font-size: var(--joplin-font-size); } .nav-search:focus { border-color: var(--joplin-color3); } .nav-menu { position: fixed; top: 30px; right: 4px; max-width: calc(100vw - 8px); overflow: hidden; z-index: 5; display: flex; flex-direction: column; padding: 3px; border: 1px solid var(--line); border-radius: 4px; background: var(--joplin-background-color); box-shadow: 0 2px 8px rgba(0, 0, 0, .25); } .nav-menu .nav-on { margin-left: auto; padding-left: 6px; } .nav-menu button { display: flex; align-items: center; gap: 6px; padding: 4px 8px; color: var(--joplin-color); font-size: var(--joplin-font-size) !important; white-space: nowrap; text-align: left; } /* the ☰ menu, as Joplin's menus */ .nav-top .nav-search { margin-right: 2px; padding-right: 22px; } [data-action=clearSearch] { width: 16px; margin: 0 4px 0 -20px; color: var(--faded); } [data-action=clearSearch]:hover { color: var(--icon); } .nav-search:placeholder-shown + [data-action=clearSearch] { display: none; } /* the × inside the search box, once there is text */ .nav-search::placeholder { color: var(--faded); }
-.nav-body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0 1px; } .nav-body > * { flex-shrink: 0; } .nav-body > .nav-outline { flex-shrink: 1; min-height: 3em; } .nav-lower { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; } .nav-lower > * { flex-shrink: 0; } /* notes and tags, scrolling on their own */ .nav-section[data-id="tags"], .nav-closed[data-id="notes"] { margin-top: auto; } .nav-closed[data-id="notes"] + .nav-section { margin-top: 0; } /* folded NOTES sits on TAGS, */ .nav-wide-outline .nav-body > .nav-outline { flex: 1 1 0; height: auto !important; max-height: none; resize: none; } .nav-wide-outline .nav-lower { flex: 0 1 auto; } /* and the outline takes the rest */ /* Tags at the bottom if there is room */
-.nav-outline { max-height: 40vh; overflow-y: scroll; resize: vertical; } /* scroll, even when short: the resize grip is drawn the scrollbar's size, or else larger */ .nav-outline:active { max-height: none; } /* while dragging its corner */ .nav-row { display: flex; align-items: center; gap: 2px; padding: 1px 2px 1px calc(2px + var(--depth, 0) * 9px); border-radius: 3px; cursor: pointer; white-space: nowrap; }
-.nav-drop { outline: 1px dashed var(--accent); outline-offset: -1px; } .nav-row:focus { outline: none; } .nav-row:focus-visible { outline: 1px solid var(--joplin-focus-outline-color); outline-offset: -1px; } /* the keyboard's row, as Joplin marks it */
-.nav-section { position: relative; overflow: hidden; gap: 0; margin-top: 6px; padding: 6px 0 2px 2px; border-top: 1px solid var(--line); border-radius: 0; font-size: 1.015em; font-weight: bold; text-transform: uppercase; color: var(--faded); } .nav-buttons { position: absolute; right: 0; display: flex; background: var(--joplin-background-color); } .nav-section:hover .nav-buttons { background: var(--hover); } /* at the edge, over the name if narrow */
-.nav-body > .nav-section:first-child, .nav-lower > :first-child:not(.nav-section) { margin: 0; padding-top: 2px; border: 0; } .nav-section > .nav-twisty { font-size: .9em; margin-right: 4px; }
-.nav-current { background: var(--joplin-selected-color); } .nav-current, .nav-strong { font-weight: 600; } .nav-twisty { flex: none; width: 7px; margin-right: 1px; font-size: .85em; color: var(--faded); } .nav-icon { flex: none; width: 14px; text-align: center; font-size: .9em; color: var(--icon); }
-.nav-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; } /* full width, so right-to-left text sits on the right */ .nav-label small { display: block; font-size: var(--joplin-font-size); } .nav-label small, .nav-empty, .nav-num { color: var(--faded); }
-.nav-mobile [data-action="jlide.toggle"], .nav-mobile [data-action="newFolder"], .nav-mobile [data-action="emptyTrash"], .nav-mobile [data-action="menu"] { display: none; } img.nav-icon { height: 1.1em; object-fit: contain; } span.nav-icon { overflow: hidden; white-space: nowrap; } /* notebook icons */ /* Android: the pop-up has its own close button; the others are not commands there */
-.nav-log { max-height: 40%; overflow: auto; margin: 0 6px 4px; padding: 4px; border: 1px solid var(--joplin-color-error); border-radius: 3px; font-size: .83em; } .nav-log > button { float: right; } .nav-log pre { margin: 0; font-family: inherit; white-space: pre-wrap; user-select: text; }
+// JLIDE (Joplin Lite IDE). The plugin holds the state; its views (panel.js) draw it, and send what is done in them to `actions`; the
+// Markdown editor's part is cursor.ts. Only Joplin's local API: no network code.
 
-/* The pickers (headings; notebooks, then notes) */
-#nav-pick-form { position: static; width: 360px; } #nav-pick-form .nav-top { padding: 0; } #nav-pick-form .nav-search { height: 24px; padding: 0 5px; border-color: var(--line); border-radius: 0; } /* as Joplin's Goto Anything */ #nav-pick-form button { padding: 1px 3px; }
-#nav-pick { max-height: 480px; overflow-y: auto; margin-top: 4px; } #nav-pick .nav-row { padding: 4px 10px 4px calc(10px + var(--depth) * 4px); border-bottom: 1px solid var(--line); border-radius: 0; } .nav-num { margin-right: .4em; }
-
-/* The tab bar, like an editor's: the current tab takes the note's background and an accent line; tabs fill the bar's height */
-#nav-tabs { flex-direction: row; overflow-x: auto; background: var(--joplin-background-color3); } .nav-tab { display: flex; align-items: center; gap: 6px; max-width: 200px; padding: 0 10px; border-top: 2px solid transparent; border-right: 1px solid var(--line); color: var(--faded); cursor: pointer; white-space: nowrap; }
-.nav-tab:hover { background: var(--hover); } .nav-tab.nav-before { box-shadow: inset 2px 0 var(--accent); } .nav-tab.nav-after { box-shadow: inset -2px 0 var(--accent); } /* where a dragged tab lands */ .nav-tab span { overflow: hidden; text-overflow: ellipsis; }
-.nav-tab.nav-current { border-top-color: var(--accent); background: var(--joplin-background-color); color: var(--joplin-color); } .nav-tab i { font-size: 12px; visibility: hidden; } .nav-tab:hover i, .nav-tab.nav-current i { visibility: visible; }
-`;
-// Loaded into Joplin's own window. Hides the OK/Cancel bar under JLIDE's pickers only (it has its own ✓ and ✕), and, while
-// JLIDE's panel is shown (its Tags row has a tags button), the status bar under the note, with its "Click to add tags..." row.
-// That bar stays when Joplin's "Tab moves focus" notice is on. And it draws a line on each side of the panel that touches another
-// visible part of the window, wherever the panel was put (Joplin marks rows and columns, and hidden parts, with inline styles).
-// The lines are overlays (the panel's content fills its box and would hide a border), drawn on the panel or on the container that
-// holds it: moving a panel in Joplin can put it in a column of its own, next to the rest. Each :has() starts from a layout item and looks
-// at its children only: a bare or body-wide :has() makes the browser recheck styles on every keystroke in the editor.
-const VIEW = '[class~="rli-plugin-view-com.github.avivyaish.jlide-jlide"]', ITEM = `:is(${VIEW}, .resizableLayoutItem:has(> ${VIEW}))`, SHOWN = ':not([style*="display: none"])';
-const JOPLIN_CSS = `${ITEM}::before, ${ITEM}::after { position: absolute; z-index: 10; pointer-events: none; background: var(--joplin-divider-color, #ddd); } /* Joplin's own divider colour */
-${[['row', 'top: 0; bottom: 0', 'right', 'left', 'width'], ['column', 'left: 0; right: 0', 'bottom', 'top', 'height']].map(([dir, across, after, before, size]) => `[style*="flex-direction: ${dir}"] > ${ITEM}:has(~ ${SHOWN})::after { content: ""; ${across}; ${after}: 0; ${size}: 1px; }
-[style*="flex-direction: ${dir}"] > ${SHOWN} ~ ${ITEM}::before { content: ""; ${across}; ${before}: 0; ${size}: 1px; }`).join('\n')}
-.user-webview-dialog:has(iframe[id="plugin-view-com.github.avivyaish.jlide-headingPicker"]) .user-dialog-button-bar,
-.rli-root:has(> ${VIEW}${SHOWN}, > .resizableLayoutItem > ${VIEW}${SHOWN}) .editor-status-bar:not(:has(.editor-status-indicator.-show)) { display: none; }`;
-// The note's title, details and toolbar, hidden (the title still shows while focused: F2 and Enter on a note type in it). In every editor
-const HIDE_BARS = '.note-title-wrapper:not(:focus-within, .-conflict) { height: 0; overflow: hidden; } .editor-toolbar, .tox-editor-header { display: none !important; }';
-// Joplin's own window takes styles only from a file: written to the plugin's data folder. Loading it again applies it again, changed. Quick
-const windowCss = () => cssWrites = cssWrites.then(async () => { if (mobile) return; const file = `${await joplin.plugins.dataDir()}/joplin.css`; await joplin.require('fs-extra').writeFile(file, JOPLIN_CSS + (state.hideBars ? HIDE_BARS : '')); await joplin.window.loadChromeCssFile(file); }).catch((e: any) => console.warn('JLIDE: window styles not loaded', e)); // clicks are written one at a time, so the file is whole when loaded; a failure is not worth stopping for
-const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'), ICONS = '<button type="submit" title="Go (Enter)"><i class="fas fa-check"></i></button><button type="button" data-cancel title="Cancel (Esc)"><i class="fas fa-times"></i></button>'; // the picker's
-// Asks before deleting. Not with Joplin's message box: on desktop, Esc there answers OK unless Cancel is called "Cancel" in Joplin's language
-// One dialog at a time: a second one (from a menu item, say, clicked while one is open) is refused, so an answer never goes to another question
-const alone = async <T>(dialog: () => Promise<T>, refused: T): Promise<T> => { if (dialogOpen) return refused; dialogOpen = true; try { return await dialog(); } finally { dialogOpen = false; } }, confirm = (message: string) => alone(async () => { await joplin.views.dialogs.setHtml(asker, `<p style="max-width: 30em">${esc(message)}</p>`); return (await joplin.views.dialogs.open(asker))?.id === 'delete'; }, false);
-const notify = (message: string, type: ToastType) => (mobile ? joplin.views.dialogs.showMessageBox(message) : joplin.views.dialogs.showToast({ message, type })), info = (message: string) => notify(message, ToastType.Info);
-
-async function getAll(path: string[], query: any): Promise<any[]> { const all: any[] = []; // every page (in a loop: no copying), leaving out the trash unless asked for (include_deleted: '1', a string)
-	for (let page = 1; ; page++) { const r = await joplin.data.get(path, { ...query, page, limit: 100 }); all.push(...r.items.filter((i: any) => query.include_deleted || !i.deleted_time)); if (!r.has_more) return all; } }
-// Whether notes changed since last asked, from Joplin's change log (which logs notes only: not notebooks, tags or tagging); when it cannot say, yes; and the folded sections, as saved (or sent by the panel): only known names
-const changes = async () => { const r = await joplin.data.get(['events'], changeCursor ? { cursor: changeCursor } : {}).catch((): any => null), was = changeCursor; changeCursor = r?.cursor ?? ''; return !r || !was || !!r.items?.length; }; const folded = (closed: any): string[] => { try { const c = typeof closed === 'string' ? JSON.parse(closed) : closed; return Array.isArray(c) ? c.filter(x => /^(outline|notes|tags)$/.test(x)) : ['tags']; } catch { return ['tags']; } };
-// Like Promise.all, 20 at a time: a big selection, notebook or tag list would otherwise send thousands of requests at once
-const batched = async <T, R>(items: T[], fn: (item: T) => Promise<R>) => { const out: R[] = []; for (let i = 0; i < items.length; i += 20) out.push(...await Promise.all(items.slice(i, i + 20).map(fn))); return out; };
-// Notes are sorted here (see inOrder): the API cannot sort a tag's notes
-const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'accent' }), byTitle = (a: any, b: any) => collator.compare(a.title, b.title), noteFields = ['id', 'title', 'parent_id', 'is_todo', 'todo_completed', 'todo_due', 'order', 'deleted_time', 'user_updated_time', 'user_created_time'];
-// Notes in the order Joplin is set to show them: its sort field and direction (a notebook's own, if it has one), to-dos not done first if so
-// set, done ones left out if so set, ties broken as Joplin breaks them; notebooks by title, reversed if so set. Read again as another note opens
-const loadSorting = async () => { for (const k of ['notes.sortOrder.field', 'notes.sortOrder.reverse', 'notes.perFolderSortOrderEnabled', 'notes.perFolderSortOrders', 'uncompletedTodosOnTop', 'showCompletedTodos', 'folders.sortOrder.reverse']) sorting[k] = await joplinSetting(k).catch((): any => undefined); };
-const inOrder = (notes: any[], folderId = '') => { const own = sorting['notes.perFolderSortOrderEnabled'] !== false && sorting['notes.perFolderSortOrders']?.[`${folderId}$field`], field = own || sorting['notes.sortOrder.field'] || 'user_updated_time', cmp = (x: any, y: any) => +(x > y) - +(x < y), top = (n: any) => +!!(sorting.uncompletedTodosOnTop !== false && n.is_todo && !n.todo_completed);
-	const by: [string, boolean][] = field === 'order' ? [['order', true], ['user_created_time', true]] : [[field, own ? !!sorting['notes.perFolderSortOrders'][`${folderId}$reverse`] : sorting['notes.sortOrder.reverse'] !== false]];
-	return notes.filter(n => sorting.showCompletedTodos !== false || !n.is_todo || !n.todo_completed).sort((a, b) => top(b) - top(a) || by.reduce((r, [f, desc]) => r || (f === 'title' ? collator.compare(a.title, b.title) : cmp(a[f], b[f])) * (desc ? -1 : 1), 0) || cmp(a.user_updated_time, b.user_updated_time) || cmp(a.user_created_time, b.user_created_time) || cmp(a.title.toLowerCase(), b.title.toLowerCase()) || cmp(a.id, b.id)); };
-async function loadNotes(key: string) { // a notebook's or tag's notes, in Joplin's order; or the whole trash
-	if (!key.startsWith('trash')) { const notes = state.notes[key] = inOrder(await getAll([...key.split('/'), 'notes'], { fields: noteFields }), key.startsWith('folders/') ? key.slice(8) : '');
-		if (!notes.length) state.tags = state.tags.filter(t => `tags/${t.id}` !== key); return; } // (a tag found empty is no longer shown)
-	// The trash as Joplin shows it: a deleted notebook holds the deleted notes and notebooks it had; the rest is at its top (the last 100 deleted)
-	const deleted = async (type: string, fields: string[]) => (await joplin.data.get([type], { fields, include_deleted: '1', order_by: 'deleted_time', order_dir: 'DESC', limit: 100 })).items.filter((i: any) => i.deleted_time);
-	const folders = (await deleted('folders', ['id', 'title', 'parent_id', 'deleted_time', 'icon'])).sort(byTitle), trash: Record<string, any[]> = {};
-	for (const n of await deleted('notes', noteFields)) (trash[folders.some(f => f.id === n.parent_id) ? `trash/${n.parent_id}` : 'trash'] ||= []).push(n);
-	state.trashFolders = folders; for (const k of Object.keys(state.notes)) if (k.startsWith('trash')) delete state.notes[k]; Object.assign(state.notes, trash); } // in one go: loads can overlap
-// Reloads open notebooks, tags and the trash. Tags not when another note opens: Joplin lists a tag's notes slowly, all of them for every page, so a tag of
-// 2,000 notes takes it seconds (tags: true, false, or the most notes of a tag that is listed again). One that cannot load (deleted for good, say) is closed.
-// For a note (only, an object), only what must: lists that hold it are patched in place (so a save while typing reads nothing), its notebook is read if it
-// is not listed there yet, and the trash if the note is or was in it. Else all open lists (only, a string: one; tags: up to that many notes; notebooks: theirs too)
-const reloadOpen = async (only?: any, tags: boolean | number = !only, notebooks = true) => { const note = only?.id ? only : null, has = (k: string) => !!state.notes[k]?.some(n => n.id === note.id); await batched(state.open.filter(k => !k.startsWith('trash/') && (notebooks || k.startsWith('tags/')) && (typeof only === 'string' ? k === only : note ? (k === 'trash' ? !!note.deleted_time || Object.keys(state.notes).some(t => t.startsWith('trash') && has(t)) : k === `folders/${note.parent_id}` && !note.deleted_time && !has(k))
-		: tags === true || !k.startsWith('tags/') || (state.notes[k]?.length ?? 0) <= +tags)), key => loadNotes(key).catch(() => forget([key]))); // 20 at a time: all may be open
-	if (note) for (const k of state.open) if (/^(tags|folders)\//.test(k) && has(k)) state.notes[k] = inOrder(state.notes[k].map(n => (n.id === note.id ? { ...n, ...Object.fromEntries(noteFields.map(f => [f, note[f]])) } : n)).filter(n => !n.deleted_time && (!k.startsWith('folders/') || n.parent_id === k.slice(8))), k.startsWith('folders/') ? k.slice(8) : ''); push(); };
-const forget = (keys: string[]) => { state.open = state.open.filter(k => !keys.includes(k)); for (const k of keys) delete state.notes[k]; }; // closed lists, and their notes
-// Notebooks, read again only if another one changed last since (ifChanged; else always: after a sync, which can bring older times, or a change JLIDE made)
-const loadFolders = async (ifChanged = false) => { const last = (await joplin.data.get(['folders'], { fields: ['id', 'updated_time'], include_deleted: '1', order_by: 'updated_time', order_dir: 'DESC', limit: 1 })).items[0], at = `${last?.id}:${last?.updated_time}`; if (ifChanged && at === foldersAt) return; foldersAt = at;
-	state.folders = (await getAll(['folders'], { fields: ['id', 'title', 'parent_id', 'deleted_time', 'icon'] })).sort((a, b) => byTitle(a, b) * (sorting['folders.sortOrder.reverse'] ? -1 : 1)); };
-// Like Joplin's sidebar, only tags on a note outside the trash (Joplin 3.7 lists only those; its first 100 tell, in any case). Asking takes Joplin as long as the tag has notes, so a tag already shown is
-// not asked again (after a sync, say): one whose notes all went to the trash stays until it is opened and found empty, or Joplin restarts
-// Has notes: Joplin's search tells quickly, but its index can lag, so only its yes counts; else the tag is asked as above (directly, for one found empty last time: quick when empty)
-async function loadTags() { const tags = (await getAll(['tags'], { fields: ['id', 'title'] })).sort(byTitle), shown = new Set(state.tags.map(t => t.id)); const found = (t: any) => joplin.data.get(['search'], { query: `tag:"${t.title.replace(/"/g, '')}"`, fields: ['id'], limit: 1 }).then((r: any) => r.items.length > 0, () => false);
-	state.tags = (await batched(tags, async t => { if (shown.has(t.id) || (!emptyTags.has(t.id) && await found(t))) return [t]; const has = (await joplin.data.get(['tags', t.id, 'notes'], { fields: ['deleted_time'], limit: 100 })).items.some((n: any) => !n.deleted_time); emptyTags[has ? 'delete' : 'add'](t.id); return has ? [t] : []; })).flat(); }
-
-// Headings as Joplin sees them, with their line, outline number (1, 1.1, 2...) and the anchor Joplin gives them: like its anchor plugin,
-// the slug of their text and inline code (images, HTML and markup left out); repeats get -2, -3... (Slugs of at most 1,000 characters: long ones are slow.)
-// The headings of the last 20 notes opened, kept while unchanged (same time of change and length): going back to a long note does not parse it again
-const parsed = new Map<string, { at: string, headings: any[] }>(), headingsOf = (note: any) => { const at = `${note.updated_time}:${note.body.length}`, hit = parsed.get(note.id); parsed.delete(note.id); const headings = hit && note.updated_time && hit.at === at ? hit.headings : extractHeadings(note.body); parsed.set(note.id, { at, headings }); if (parsed.size > 20) parsed.delete(parsed.keys().next().value); return headings; };
-function extractHeadings(body: string) { const headings: any[] = [], used = new Set<string>(), next = new Map<string, number>(), parents = [{ level: 0, num: '', kids: 0 }];
-	const env = {}, tokens: any[] = []; md.block.parse(body.replace(/\r\n?/g, '\n').replace(/\0/g, '\uFFFD'), md, env, tokens); // the blocks; then the text of headings only (fast on long notes)
-	tokens.forEach((t: any, i: number) => { if (t.type !== 'heading_open') return;
-		const level = +t.tag[1], text = md.parseInline(tokens[i + 1].content, env)[0].children.filter((c: any) => c.type === 'text' || c.type === 'code_inline').map((c: any) => c.content).join('');
-		const base = uslug(text.slice(0, 1000)); let slug = base, n = next.get(base) || 2; while (used.has(slug)) slug = `${base}-${n++}`; next.set(base, n);
-		while (parents[parents.length - 1].level >= level) parents.pop(); const parent = parents[parents.length - 1], num = parent.num + ++parent.kids;
-		used.add(slug); parents.push({ level, num: `${num}.`, kids: 0 }); headings.push({ level, text, slug, line: t.map[0], num });
-	}); return headings; }
-
-// Tabs: every note opened, from anywhere, gets a tab next to the current one. The current tab is the open note's.
-const tabIndex = (id = state.noteId) => state.tabs.findIndex(t => t.id === id), showTab = (i: number) => state.tabs[i] && goTo(state.tabs[i].id);
-// Quick steps go on from the note last stepped to while Joplin still shows one the steps passed (else each would start from the same note).
-// Notes open one at a time, in order, skipping those a later step has passed already; one that Joplin leaves unanswered holds the rest 3 s at most
-let going = { path: [] as string[], to: '', at: 0 }, opening: Promise<any> = Promise.resolve(); const here = () => (going.path.includes(state.noteId) && Date.now() - going.at < 2000 ? going.to : state.noteId), goTo = (id: string) => {
-	going = { path: [...(here() === state.noteId ? [state.noteId] : going.path.slice(-99)), id], to: id, at: Date.now() };
-	return opening = opening.catch((): any => null).then(() => id === going.to && Promise.race([run('openNote', id), new Promise(done => setTimeout(done, 3000))])); };
-// The previous or next note among those the panel shows in open notebooks (sub-notebooks first, as there), from the last back to the first
-const shownNotes = (parent = ''): any[] => state.folders.filter(f => f.parent_id === parent && state.open.includes(`folders/${f.id}`)).flatMap(f => [...shownNotes(f.id), ...(state.notes[`folders/${f.id}`] || [])]);
-const stepNote = async (by: number) => { const notes = shownNotes(), i = notes.findIndex(n => n.id === here()); if (notes.length) await goTo(notes[i < 0 ? (by > 0 ? 0 : notes.length - 1) : (i + by + notes.length) % notes.length].id); };
-// The previous or next tab, and heading (before the first heading, the first or the last one), from the last back to the first
-const stepTab = (step: number) => showTab((tabIndex(here()) + step + state.tabs.length) % state.tabs.length), stepHeading = (by: number) => { const n = state.headings.length; if (n) jumpTo(state.current < 0 ? (by > 0 ? 0 : n - 1) : (state.current + by + n) % n); }; // both wrap around
-async function saveTabs(prune = false) { // prune: drop the tabs of notes deleted since, and update titles (renamed elsewhere, or by a sync); a failed read changes nothing
-	if (prune) await Promise.all([...state.tabs].map(async t => { const n = await joplin.data.get(['notes', t.id], { fields: ['title', 'deleted_time'] }).catch((e: any) => (missing(e) ? null : t)); if (n && !n.deleted_time) t.title = n.title; else state.tabs = state.tabs.filter(x => x !== t); })); // all at once
-	const json = JSON.stringify(state.tabs); if (json !== savedTabs) await joplin.settings.setValue('tabs', savedTabs = json); }
-// At most state.tabLimit tabs (10 unless set otherwise): the first ones close (and can reopen), never the current one
-const trimTabs = () => { while (state.tabs.length > state.tabLimit) closedTabs = [...closedTabs.slice(-99), state.tabs.splice(state.tabs[0].id === state.noteId ? 1 : 0, 1)[0].id]; };
-async function closeTab(id = state.noteId) { // the next tab, or else the previous one, replaces a closed current tab
-	const i = tabIndex(id); if (i < 0) return; closedTabs = [...closedTabs.slice(-99), id]; state.tabs.splice(i, 1); saveTabs(); push(); if (id === state.noteId) await showTab(Math.min(i, state.tabs.length - 1)); }
-async function loadNote() { // only the latest call counts: when notes are switched quickly, an older answer can come last
-	const load = ++noteLoads, note = await joplin.workspace.selectedNote(), previous = tabIndex(); if (load !== noteLoads) return;
-	if (note?.id !== state.noteId) Object.assign(state, { noteId: note?.id || '', current: -1 }); if (note?.id === going.to) going.path = []; state.headings = note ? headingsOf(note) : []; if (!note) return; // (steps that arrive end)
-	if (tabIndex() < 0) state.tabs.splice(previous + 1, 0, { id: note.id, title: '' }); state.tabs[tabIndex()].title = note.title; trimTabs(); saveTabs(); return note; } // a new tab after the current one
-
-// After asking, deletes every attachment that no note links to: no note's text has its ID (notes in the trash and conflicts included).
-// The notes themselves are read, a page at a time: Joplin's indexes of links and of search lag behind syncs and edits, and cannot read
-// encrypted or locked notes. So it waits while any note is still encrypted or locked (its text unknown), while a sync runs, and, with
-// sync on, until a sync has completed without errors. Attachments younger than a week are kept: another device may not have uploaded
-// their note yet. It stops if a sync runs meanwhile. The API cannot see note history: the dialog says so.
-// One clean-up at a time (the broom and the menu run the same)
-const cleanAttachments = () => cleaning ||= cleanUp().finally(() => { cleaning = null; }); async function cleanUp() {
-	const synced = state.sync.time; if (state.sync.running || ((await joplinSetting('sync.target')) && (!synced || state.sync.errors))) return info('Sync without errors first');
-	const started = Date.now(), unused = new Set((await getAll(['resources'], { fields: ['id', 'created_time'] })).filter(r => started - r.created_time > 7 * 86400000).map(r => r.id));
-	// Leaves out of unused what notes link to: all notes; or, since a time, those changed since then (newest first). False if a note cannot be read
-	const read = async (since = 0) => { for (let page = 1, more = unused.size > 0; more; page++) { const r = await joplin.data.get(['notes'], { fields: ['body', 'encryption_applied', 'updated_time'], include_deleted: '1', include_conflicts: '1', page, limit: 100, ...(since ? { order_by: 'updated_time', order_dir: 'DESC' } : {}) }); more = r.has_more && r.items.every((n: any) => n.updated_time >= since);
-		for (const n of r.items) { if (n.encryption_applied || n.body === 'The content of this note is locked') return false; for (const id of (n.body || '').match(/[0-9a-f]{32}/g) || []) unused.delete(id); } } return true; };
-	if (!(await read())) return info('Unlock encrypted or locked notes first'); await batched([...unused], async id => { if ((await joplin.data.get(['resources', id, 'notes'], { fields: ['id'] })).items.length) unused.delete(id); }); // and, to be sure, those Joplin's index links (asked 20 at a time)
-	if (!unused.size) return info('No unused attachments'); if (!(await confirm(`Delete ${unused.size} unused attachment(s)? Note history loses them too. This cannot be undone.`)) || !(await read(started - 60000))) return; // (and again: a link added while it read or asked keeps its attachment)
-	let deleted = 0, failed = 0; for (const id of unused) if (!state.sync.running && state.sync.time === synced) await joplin.data.delete(['resources', id]).then(() => deleted++, () => failed++); // one at a time; none once a sync has run
-	await notify(`Deleted ${deleted} unused attachment(s)${failed ? `; ${failed} could not be deleted` : ''}${unused.size - deleted - failed ? `; ${unused.size - deleted - failed} kept: a sync ran meanwhile` : ''}`, failed ? ToastType.Error : ToastType.Success); }
-async function lastSyncErrors() { // plugins are only told that a sync had errors; Joplin writes them to log.txt
-	if (mobile) return 'On Android, see the log in Joplin\'s settings.';
-	const file = `${await joplinSetting('profileDir')}/log.txt`, fs = joplin.require('fs-extra'), { size } = await fs.stat(file).catch(() => ({ size: 0 }));
-	let log = ''; if (size) for await (const part of fs.createReadStream(file, { start: Math.max(0, size - 1e6), encoding: 'utf8' })) log += part; // its last megabyte: Joplin lets it reach 100 MB
-	const errors = log.slice(log.lastIndexOf('There was some errors:')).split('\n').slice(1).filter(l => l.includes('Synchronizer: [warn] ')); // that sync's warnings
-	return errors.slice(0, 20).map(l => l.replace(/^.*?Synchronizer: \[warn\] /, '')).join('\n') || `No error details in ${file}`; }
-
-async function jumpTo(index: number, focusNote = false) {
-	const heading = Number.isInteger(index) && state.headings[index]; if (!heading) return; state.current = index; jumpedAt = Date.now(); toPanel({ current: index }); // alone: redraws only the outline
-	if (mobile) await run('dismissPluginPanels'); else if (focusNote) await run('focusElementNoteBody'); // Android: the panel covers the note; else focus first, as it can move the view
-	const markdownEditor = mobile || (await joplinSetting('editor.codeView') && (await joplinSetting('noteVisiblePanes')).includes('editor'));
-	// By line in the Markdown editor (the viewer of split view follows); otherwise, or if Android's editor turns out to be closed, by anchor
-	await (markdownEditor ? run('editor.execCommand', { name: 'jlideGoToLine', args: [heading.line] }) : Promise.reject()).catch(() => run('scrollToHash', heading.slug)); }
-// The pickers (headings; notebooks, then notes). In a plugin dialog, Enter or a form submit presses "ok" and Escape "cancel" (both hidden
-// by joplin.css); the picker sends its choice by message as it changes. "max-content" lets Joplin size the dialog to it. Gives -1 if none.
-// With items null, the picker is a text box: go gets what was typed (an empty list is just an empty picker)
-async function pick(placeholder: string, items: { text: string, num?: string, level?: number }[] | null, go: (index: number, typed?: string) => any) {
-	const top = (items || []).reduce((least, h) => Math.min(least, h.level || 0), 6), rows = (items || []).map((h, i) => `<div class="nav-row" data-id="${i}" style="--depth:${(h.level || 0) - top}">${h.num ? `<span class="nav-num">${h.num}</span>` : ''}<span class="nav-label" dir="auto">${esc(h.text)}</span></div>`);
-	const choice = await alone(async () => { await joplin.views.dialogs.setHtml(picker, `<style>${CSS} #joplin-plugin-content { width: max-content; }</style><form id="nav-pick-form" name="pick">
-		<div class="nav-top"><input class="nav-search" name="q" placeholder="${esc(placeholder)}" autocomplete="off">${mobile ? '' : ICONS}</div><div id="nav-pick">${rows.join('')}</div></form>`); picked = -1; const r = await joplin.views.dialogs.open(picker); return r?.id === 'ok' ? { index: picked, typed: String(r.formData?.pick?.q ?? '') } : null; }, null);
-	if (choice && (!items || items[choice.index])) { await sleep(150); await go(choice.index, choice.typed); } } // once it has closed
-// A notebook (listed as in the sidebar, by its path: Projects / Sub), then one of its notes, last modified first
-const notebookPaths = (parent = '', prefix = ''): any[] => state.folders.filter(f => f.parent_id === parent).flatMap(f => [{ id: f.id, text: prefix + f.title }, ...notebookPaths(f.id, `${prefix + f.title} / `)]);
-const pickNote = (folders = notebookPaths()) => pick('Go to notebook', folders, async i => { const notes = inOrder(await getAll(['folders', folders[i].id, 'notes'], { fields: noteFields }), folders[i].id);
-	await pick(`Go to a note in ${folders[i].text}`, notes.map(n => ({ text: n.title })), j => actions.command({ name: 'openNote', args: [notes[j].id] })); });
-
-const actions: Record<string, (m: any) => any> = { // messages from panel.js
-	command: async m => { // only the commands the panel uses:
-		if (!/^(openNote|synchronize|newNote|newFolder|setTags|deleteNote|permanentlyDeleteNote|emptyTrash|openFolderDialog|renameTag|toggleMenuBar|focusElementNoteTitle)$/.test(m.name) && !ours.has(m.name)) return; // and JLIDE's own
-		const ids = [].concat(m.args?.[0] ?? []), title = Object.values(state.notes).flat().find(n => n.id === ids[0])?.title; // notes to the trash: Joplin's Delete does not ask, JLIDE does
-		if (m.name === 'deleteNote' && !(await confirm(ids.length > 1 ? `Move ${ids.length} notes to the trash?` : `Move ${title === undefined ? 'the note' : `"${title}"`} to the trash?`))) return;
-		await run(m.name, ...(/deleteNote$/i.test(m.name) ? [ids.filter(isId)] : m.args || [])); if (mobile && m.name === 'openNote') await run('dismissPluginPanels'); // on Android, show the note
-		if (/deleteNote|emptyTrash/i.test(m.name)) { await saveTabs(true); await reloadOpen(); } }, // (the panel shows what Joplin did, unless it was cancelled)
-	tabLimit: () => pick(`Max tabs, 1 to 100 (now ${state.tabLimit})`, null, async (_, typed) => { const n = Math.round(+typed);
-		if (!(n >= 1 && n <= 100)) return info('Type a number from 1 to 100'); await joplin.settings.setValue('tabLimit', state.tabLimit = n); trimTabs(); await saveTabs(); push(); }), stepNote: m => stepNote(m.by < 0 ? -1 : 1), sections: m => joplin.settings.setValue('sections', JSON.stringify(state.closed = folded(m.closed))),
-	// All notebooks closed if any is open, else all open; and the small ones
-	foldNotebooks: async () => { const open = state.open.filter(k => k.startsWith('folders/')); if (open.length) { forget(open); push(); } else { state.open.push(...state.folders.map(f => `folders/${f.id}`)); await reloadOpen(undefined, false); } }, ready: () => state, closeTab: m => closeTab(m.id), stepTab: m => state.tabs.length && stepTab(m.by < 0 ? -1 : 1), stepHeading: m => stepHeading(m.by < 0 ? -1 : 1), jump: m => jumpTo(m.index), syncError: lastSyncErrors,
-	moveTab: m => { if (tabIndex(m.id) < 0 || tabIndex(m.to) < 0) return; const [tab] = state.tabs.splice(tabIndex(m.id), 1); state.tabs.splice(tabIndex(m.to) + (m.after ? 1 : 0), 0, tab); saveTabs(); push(); }, // dropped on a tab's left or right half
-	moveNotes: async m => { if (!isId(m.folderId) || !Array.isArray(m.ids)) return; m.ids = m.ids.filter(isId); // dropped on a notebook (out of the trash too). As Joplin's own move: a note keeps its modified time, takes the notebook's share
-		const target = await joplin.data.get(['folders', m.folderId], { fields: ['share_id', 'deleted_time'] }), was = new Map<string, any>(), fields = ['parent_id', 'deleted_time', 'share_id', 'user_updated_time'];
-		if (target.deleted_time) return info('To trash notes, delete them'); // not into the trash: they would vanish
-		const failed = (await batched(m.ids, (id: any) => (async () => { const n = await joplin.data.get(['notes', id], { fields }); was.set(id, n); await joplin.data.put(['notes', id], null, { parent_id: m.folderId, deleted_time: 0, share_id: target.share_id || '', user_updated_time: n.user_updated_time }); })().then(() => false, () => true))).filter(Boolean).length;
-		// If the notebook went to the trash meanwhile (a sync), the notes go back where they were: else they would vanish in it
-		if ((await joplin.data.get(['folders', m.folderId], { fields: ['deleted_time'] })).deleted_time) { await batched([...was], ([id, n]) => joplin.data.put(['notes', id], null, n).catch((): any => null)); await reloadOpen(undefined, false); return info('The notebook was trashed meanwhile: notes not moved'); }
-		await reloadOpen(undefined, false); if (failed) throw new Error(`${failed} of ${m.ids.length} notes not moved`); }, // all at once; the panel shows what moved
-	// A notebook dropped on another, or on NOTES (to: "", the top level; a missing one is not). As Joplin's own move: never the top of a shared notebook, nor into
-	moveFolder: async m => { if (!isId(m.id) || typeof m.to !== 'string') return;
-		const get = (f: string) => joplin.data.get(['folders', f], { fields: ['parent_id', 'share_id', 'deleted_time'] }), folder = await get(m.id); if (folder.share_id && !folder.parent_id) return info('Cannot move the top of a shared notebook');
-		let p = m.to; for (const seen = new Set(); p && !seen.has(p); seen.add(p)) { const f = await get(p); if (p === m.id || f.deleted_time) break; p = f.parent_id; } // itself, its sub-notebooks, the trash (fresh data);
-		// nor under notebooks a sync left in a loop (p is then set): it would vanish. A shared sub-notebook moved to the top leaves its share
-		if (p) return info('Cannot move notebook to this location'); await joplin.data.put(['folders', m.id], null, { parent_id: m.to, ...(folder.share_id && folder.parent_id && !m.to ? { share_id: '' } : {}) }); await loadFolders(); push(); },
-	restoreFolder: async m => { if (!isId(m.id)) return; if ((await joplin.data.get(['folders', m.id], { fields: ['deleted_time'] })).deleted_time) await run('restoreFolder', [m.id]); await actions.moveFolder(m); await reloadOpen(); }, // as Joplin restores it (with what was deleted with it; only if still deleted: the panel may be older), then moved
-	deleteFolder: async m => { if (!isId(m.id)) return; // a notebook, with all it holds: to the trash, or for good (Shift+Delete, or Delete in the trash). After asking
-		// (fresh data; and, as Joplin's own delete, a warning for the inbox of Joplin Cloud)
-		const all = await getAll(['folders'], { fields: ['id', 'parent_id', 'title'], include_deleted: '1' }), ids = [m.id], name = `"${all.find(f => f.id === m.id)?.title}" and everything in it`, inbox = m.id === (await joplinSetting('sync.10.inboxId')) ? ' It is your Joplin Cloud inbox: recent email to it may be lost.' : '';
-		// Joplin's own delete never ends on notebooks that a sync left in a loop: those are refused (fresh data, as the panel may be older)
-		if (!all.some(f => f.id === m.id)) { await loadFolders(); return push(); } for (let p = m.id, seen = new Set(); p; seen.add(p), p = all.find(f => f.id === p)?.parent_id) if (seen.has(p)) return notify('A sync left this notebook in a loop: Joplin cannot delete it', ToastType.Error);
-		if (!(await confirm((m.forGood ? `Permanently delete ${name}? This cannot be undone.` : `Move ${name} to the trash?`) + inbox))) return;
-		// For good: the notebook, everything under it, and their notes, those already in the trash too (Joplin's own delete leaves them, as its Empty trash knows)
-		if (m.forGood) { for (const id of ids) ids.push(...all.filter(f => f.parent_id === id && !ids.includes(f.id)).map(f => f.id));
-			for (const id of ids) await batched(await getAll(['folders', id, 'notes'], { fields: ['id'], include_deleted: '1' }), n => joplin.data.delete(['notes', n.id], { permanent: '1' })); }
-		await joplin.data.delete(['folders', m.id], m.forGood ? { permanent: '1' } : {}); await loadFolders(); await saveTabs(true); await reloadOpen(); },
-	// Space on a to-do; and a reload after Joplin's tags or rename box
-	toggleTodo: async m => { if (!isId(m.id)) return; await joplin.data.put(['notes', m.id], null, { todo_completed: m.done ? Date.now() : 0 }); await reloadOpen(await joplin.data.get(['notes', m.id], { fields: noteFields })); }, reload: async () => { await Promise.all([loadTags(), loadFolders(), reloadOpen(undefined, 500)]); // after Joplin's tags or rename box
-		// (a tag of more than 500 notes, slow to list, only gets the open note added or removed, as its tags now are)
-		const note = state.noteId && await joplin.data.get(['notes', state.noteId], { fields: noteFields }).catch((): any => null), mine = note ? (await getAll(['notes', note.id, 'tags'], { fields: ['id'] })).map((t: any) => `tags/${t.id}`) : [];
-		for (const k of state.open) if (k.startsWith('tags/') && (state.notes[k]?.length ?? 0) > 500) state.notes[k] = inOrder([...state.notes[k].filter(n => n.id !== note?.id), ...(mine.includes(k) && !note.deleted_time ? [note] : [])]); push(); },
-	// The outline's height, in thousandths of the panel's; and a search, as Joplin's search box does it
-	outlineShare: m => joplin.settings.setValue('outlineShare', state.outlineShare = Math.min(1000, Math.max(0, Math.round(+m.value) || 0))), search: async m => (await joplin.data.get(['search'], { query: String(m.query ?? '').slice(0, 1000), fields: noteFields, limit: 50 })).items,
-	toggle: async m => { if (typeof m.key !== 'string' || !/^(trash|(folders|tags|trash)\/[^/]+)$/.test(m.key)) return; if (!state.open.includes(m.key)) state.open.push(m.key); else forget([m.key]); await reloadOpen(m.key); }, // open or close (and forget) a notebook, tag or the trash
+interface Tab { id: string; title: string }
+const state = {
+	mobile: false, commands: {} as Record<string, { label: string, key: string }>, // commands: those the panel shows, with their shortcuts
+	folders: [] as any[], trashFolders: [] as any[], tags: [] as any[],
+	open: [] as string[], notes: {} as Record<string, any[]>, // open lists ("folders/<id>", "tags/<id>", "trash", "trash/<id>"), and their notes
+	noteId: '', headings: [] as Heading[], current: -1, unfolded: [] as number[], // current: the heading at the editor's cursor, or the last one jumped to
+	sync: { running: false, time: 0, errors: false },
+	// Kept across restarts (see `checked`). tabBar: 0 with two tabs or more, 1 always, 2 never. outlineShare: in thousandths of the panel's height
+	tabs: [] as Tab[], sections: ['tags'], outlineShare: 0, tabBar: 0, tabLimit: 10, hideBars: false, lineNumbers: false, // sections: the folded ones
 };
+type Key = keyof typeof state;
+let panel = '', tabBar = '', picker = '', asker = ''; // views. Android: no tab bar, menus or window styles
+
+// ---- Helpers
+
+const sleep = (ms: number) => new Promise(done => setTimeout(done, ms));
+// Functions, not variables: Joplin's API object remembers partial paths, so keeping joplin.views.panels (say) in a variable breaks it
+const panels = () => joplin.views.panels, dialogs = () => joplin.views.dialogs;
+const run = (name: string, ...args: any[]) => joplin.commands.execute(name, ...args), joplinSetting = (key: string) => joplin.settings.globalValue(key);
+/** Tells the user, under JLIDE's name: a toast, or on Android a box */
+const notify = (message: string, type = ToastType.Info) => (state.mobile ? dialogs().showMessageBox(`JLIDE: ${message}`) : dialogs().showToast({ message: `JLIDE: ${message}`, type }));
+const warn = (e: any) => console.warn('JLIDE:', e), toast = (e: any) => notify(e?.message || e, ToastType.Error);
+/** What Joplin calls: a failure is reported, never left unhandled */
+const safely = <T extends any[]>(fn: (...args: T)=> any, report: (e: any)=> any = toast) => async (...args: T) => { try { return await fn(...args); } catch (e) { await report(e); } };
+const flip = <T>(list: T[], x: T) => (list.includes(x) ? list.filter(y => y !== x) : [...list, x]);
+/** Whether an object has a key itself: "constructor" and the like, which every object inherits, do not count */
+const has = (object: object, key: any) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(object, key);
+
+/** An API path; an empty or odd ID is refused, as it could stand for something else */
+const path = (p: string) => { if (!/^\w+(\/\w+)*$/.test(p)) throw new Error(`Invalid item: ${p}`); return p.split('/'); };
+const get = async (p: string, fields: string[], query: any = {}) => joplin.data.get(path(p), { fields, ...query });
+const put = async (p: string, changes: any) => joplin.data.put(path(p), null, changes);
+const remove = async (p: string, forGood = false) => joplin.data.delete(path(p), forGood ? { permanent: '1' } : {});
+const WITH_TRASH = { include_deleted: '1' }, gone = (e: any) => e?.httpCode === 404 || /not found/i.test(e?.message); // gone: what failed is no longer there
+/** A list, page after page of 100 */
+async function* pages(p: string, fields: string[], query: any = {}): AsyncGenerator<any[]> {
+	for (let page = 1, more = true; more; page++) {
+		const { items, has_more } = await get(p, fields, { ...query, page, limit: 100 });
+		yield items;
+		more = has_more;
+	}
+}
+/** Every page, leaving out the trash (by deleted_time, for what has it) unless asked for */
+async function getAll(p: string, fields: string[], query: any = {}) {
+	const all: any[] = [];
+	for await (const items of pages(p, fields, query)) all.push(...items.filter(i => query.include_deleted || !i.deleted_time));
+	return all;
+}
+/** Like Promise.all, 20 at a time: a big selection or list would otherwise send thousands of requests at once */
+async function batched<T, R>(items: T[], fn: (item: T)=> Promise<R>) {
+	const out: R[] = [];
+	for (let i = 0; i < items.length; i += 20) out.push(...await Promise.all(items.slice(i, i + 20).map(fn)));
+	return out;
+}
+
+// ---- The views
+
+const sent: Record<string, string> = {}, sentLists: Record<string, string> = {}; // the state and each list of notes, as last sent
+let tabBarShown: boolean;
+const SORT_ONLY = new Set(['parent_id', 'order', 'user_updated_time', 'user_created_time']);
+/** Of listed notes the views get only what they draw, so a save that changes none of it (while typing, say) sends nothing */
+const drawn = (field: string, value: any) => (SORT_ONLY.has(field) ? undefined : value);
+/** What differs in these keys from what was last sent (kept in `was`); null for what is gone */
+function changes(was: Record<string, string>, now: Record<string, any>, keys: string[], only?: typeof drawn) {
+	const patch: Record<string, any> = {};
+	for (const key of keys) {
+		const json = JSON.stringify(now[key], only);
+		if (json === was[key]) continue;
+		patch[key] = json ? JSON.parse(json) : null;
+		if (json) was[key] = json; else delete was[key];
+	}
+	return patch;
+}
+/** Sends the views what changed in the state, among these keys or all, and returns it; of the notes, only the lists that changed */
+function push(...keys: Key[]) {
+	if (!keys.length) keys = Object.keys(state) as Key[];
+	const patch = changes(sent, state, keys.filter(k => k !== 'notes'));
+	const lists = keys.includes('notes') ? changes(sentLists, state.notes, Object.keys({ ...sentLists, ...state.notes }), drawn) : {};
+	if (Object.keys(lists).length) patch.notes = lists;
+	if (panel && Object.keys(patch).length) panels().postMessage(panel, { state: patch });
+	if (!tabBar || !(patch.tabs || 'noteId' in patch || 'tabBar' in patch)) return patch;
+	panels().postMessage(tabBar, { state: { tabs: state.tabs, noteId: state.noteId } });
+	const show = [state.tabs.length > 1, true, false][state.tabBar];
+	if (show !== tabBarShown) panels().show(tabBar, tabBarShown = show).catch(warn);
+	return patch;
+}
+const inPanel = (act: string) => async () => { await panels().show(panel); panels().postMessage(panel, { act }); };
+
+const SECTIONS = ['outline', 'notes', 'tags'], ID = /^\w+$/;
+const within = (value: any, least: number, most: number, unset: number) => clamp(Math.round(+value) || unset, least, most);
+const list = (json: string): any[] => { try { const items = JSON.parse(json); return Array.isArray(items) ? items : []; } catch { return []; } };
+/** What is kept across restarts, in JLIDE's own settings: each made valid, whatever was stored */
+const checked: Partial<Record<Key, (value: any)=> any>> = {
+	outlineShare: v => within(v, 0, 1000, 0), tabBar: v => within(v, 0, 2, 0), tabLimit: v => within(v, 1, 100, 10), hideBars: Boolean, lineNumbers: Boolean,
+	sections: v => list(v).filter(name => SECTIONS.includes(name)),
+	tabs: v => [...new Map<string, Tab>(list(v).filter(t => typeof t?.id === 'string' && ID.test(t.id)).map(t => [t.id, { id: t.id, title: String(t.title ?? '') }])).values()].slice(0, 100),
+};
+const stored = (value: any) => (typeof value === 'object' ? JSON.stringify(value) : value);
+/** Sets what is kept across restarts: all changes to it are made here, so it is written only if it changed (tabs are saved whenever a note is read) */
+async function save<K extends Key>(key: K, value: (typeof state)[K]) { state[key] = value; if (key in push(key)) await joplin.settings.setValue(key, stored(value)); }
+const flipSection = (name: string) => SECTIONS.includes(name) && save('sections', flip(state.sections, name));
+/** Shows the panel, with a section unfolded */
+async function showSection(name: string) { await panels().show(panel); if (state.sections.includes(name)) await flipSection(name); }
+
+/** Joplin's own window takes styles only from a file, in the plugin's data folder. One write at a time, so the file is whole when loaded */
+let styling: Promise<any> = Promise.resolve();
+const styleWindow = () => styling = styling.then(safely(async () => {
+	if (state.mobile) return;
+	const file = `${await joplin.plugins.dataDir()}/joplin.css`;
+	await joplin.require('fs-extra').writeFile(file, JOPLIN_CSS + (state.hideBars ? HIDE_BARS : ''));
+	await joplin.window.loadChromeCssFile(file);
+}, warn));
+
+let dialogOpen = false;
+/** One dialog at a time: a second one (from a menu item, say) is refused, so an answer never goes to another question. HTML in, the answer out */
+async function ask(view: string, html: string) {
+	if (dialogOpen) return null;
+	dialogOpen = true;
+	try { await dialogs().setHtml(view, html); return await dialogs().open(view); } finally { dialogOpen = false; }
+}
+/** Asks before deleting. Not with Joplin's message box: on desktop, Esc there answers OK unless Cancel is called "Cancel" in Joplin's language */
+const confirm = async (message: string) => (await ask(asker, `<p style="max-width: 30em">${esc(message)}</p>`))?.id === 'delete';
+
+let picked = -1; // the picker sends its choice as it changes
+/**
+ * A list to pick from (headings; notebooks, then notes), or, with items null, a text box: go gets the index and the text. In a plugin dialog, Enter
+ * or a form submit presses "ok" and Escape "cancel" (both hidden by JOPLIN_CSS). "max-content" lets Joplin size the dialog to it
+ */
+async function pick(placeholder: string, items: { text: string, num?: string, depth?: number }[] | null, go: (index: number, typed: string)=> any) {
+	const rows = (items || []).map(({ text, num, depth = 0 }, i) => row(`role="option" data-id="${i}"`, depth, text, { before: num ? `<span class="nav-num">${num}</span>` : '' }));
+	const buttons = state.mobile ? '' : button('type="submit"', 'check', 'Go (Enter)') + button('type="button" data-cancel', 'times', 'Cancel (Esc)');
+	picked = -1;
+	const answer = await ask(picker, `<style>${CSS} #joplin-plugin-content { width: max-content; }</style><form id="nav-pick-form" name="pick">
+		<div class="nav-top"><input class="nav-search" name="q" placeholder="${esc(placeholder)}" autocomplete="off">${buttons}</div><div id="nav-pick" role="listbox">${rows.join('')}</div></form>`);
+	const index = picked;
+	if (answer?.id !== 'ok' || (items && !items[index])) return;
+	await sleep(150); // once it has closed
+	await go(index, String(answer.formData?.pick?.q ?? ''));
+}
+
+// ---- Notebooks, tags and their notes
+
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'accent' }), byTitle = (a: any, b: any) => collator.compare(a.title, b.title);
+const NOTE_FIELDS = ['id', 'title', 'parent_id', 'is_todo', 'todo_completed', 'order', 'deleted_time', 'user_updated_time', 'user_created_time'];
+const FOLDER_FIELDS = ['id', 'title', 'parent_id', 'deleted_time', 'icon'], MANY = 500; // MANY: Joplin takes seconds to list a tag with more notes, so only opening it does
+
+let sorting: Record<string, any> = {};
+async function loadSorting() {
+	const keys = ['notes.sortOrder.field', 'notes.sortOrder.reverse', 'notes.perFolderSortOrderEnabled', 'notes.perFolderSortOrders', 'uncompletedTodosOnTop', 'showCompletedTodos', 'folders.sortOrder.reverse'];
+	sorting = Object.fromEntries(await Promise.all(keys.map(async k => [k, await joplinSetting(k).catch((): any => undefined)])));
+}
+/**
+ * A list's notes in the order Joplin is set to show them (the API cannot sort a tag's): its sort field and direction (a notebook's own, if it has one),
+ * to-dos not done first if so set, done ones left out if so set, and ties broken as Joplin breaks them
+ */
+function inOrder(notes: any[], key: string) {
+	const folderId = key.split('/')[1], own = sorting['notes.perFolderSortOrderEnabled'] !== false && sorting['notes.perFolderSortOrders'] || {};
+	const field = own[`${folderId}$field`] || sorting['notes.sortOrder.field'] || 'user_updated_time';
+	const reverse = own[`${folderId}$field`] ? !!own[`${folderId}$reverse`] : sorting['notes.sortOrder.reverse'] !== false;
+	const compare = (a: any, b: any, f: string) => (f === 'title' ? byTitle(a, b) : +(a[f] > b[f]) - +(a[f] < b[f])), order = field === 'order' ? ['order', 'user_created_time'] : [field];
+	const onTop = (n: any) => +!!(sorting.uncompletedTodosOnTop !== false && n.is_todo && !n.todo_completed);
+	const way = reverse || field === 'order' ? -1 : 1;
+	return notes.filter(n => sorting.showCompletedTodos !== false || !n.is_todo || !n.todo_completed).sort((a, b) => onTop(b) - onTop(a)
+		|| order.reduce((r, f) => r || way * compare(a, b, f), 0) || ['user_updated_time', 'user_created_time', 'title', 'id'].reduce((r, f) => r || compare(a, b, f), 0));
+}
+
+/** The trash as Joplin shows it: a deleted notebook holds the deleted notes and notebooks it had; the rest is at its top (the last 100 deleted) */
+async function loadTrash() {
+	const deleted = async (type: string, fields: string[]) => (await get(type, fields, { ...WITH_TRASH, order_by: 'deleted_time', order_dir: 'DESC', limit: 100 })).items.filter((i: any) => i.deleted_time);
+	const [folders, notes] = await Promise.all([deleted('folders', FOLDER_FIELDS), deleted('notes', NOTE_FIELDS)]), ids = new Set(folders.map((f: any) => f.id));
+	const lists: Record<string, any[]> = {};
+	for (const n of notes) (lists[ids.has(n.parent_id) ? `trash/${n.parent_id}` : 'trash'] ||= []).push(n);
+	state.trashFolders = folders.sort(byTitle);
+	state.notes = { ...Object.fromEntries(Object.entries(state.notes).filter(([k]) => !k.startsWith('trash'))), ...lists };
+}
+const listNotes = async (key: string) => inOrder(await getAll(`${key}/notes`, NOTE_FIELDS), key);
+async function loadList(key: string) {
+	if (key === 'trash') return loadTrash();
+	const notes = await listNotes(key);
+	state.notes[key] = notes; // (not in one step: loading the trash meanwhile puts a new object in state.notes)
+	if (!notes.length) state.tags = state.tags.filter(t => `tags/${t.id}` !== key); // an empty tag is not shown
+}
+const close = (keys: string[]) => { state.open = state.open.filter(k => !keys.includes(k)); for (const k of keys) delete state.notes[k]; };
+/** Reads open lists again (the trash as a whole); one that cannot be read (deleted for good, say), or was closed meanwhile, is closed */
+async function reload(keys: string[]) {
+	await batched([...new Set(keys.map(k => (k.startsWith('trash') ? 'trash' : k)))], key => loadList(key).catch(() => close([key])));
+	close(keys.filter(k => !state.open.includes(k)));
+	push();
+}
+/** Open lists, without tags of more than `most` notes (-1: without tags) */
+const lists = (most = Infinity) => state.open.filter(k => !k.startsWith('tags/') || (state.notes[k]?.length ?? 0) <= most);
+
+const holds = (key: string, id: string) => !!state.notes[key]?.some(n => n.id === id);
+/** After a note changed: open lists that hold it are changed in place (so a save while typing reads nothing); only the trash, or a notebook it is new in, is read */
+async function updateNote(note: any) {
+	const home = `folders/${note.parent_id}`, inTrash = Object.keys(state.notes).some(k => k.startsWith('trash') && holds(k, note.id)), line = Object.fromEntries(NOTE_FIELDS.map(f => [f, note[f]]));
+	const moved = state.open.filter(k => (k === 'trash' ? note.deleted_time || inTrash : k === home && !note.deleted_time && !holds(k, note.id)));
+	if (moved.length) await reload(moved);
+	for (const k of state.open) if (!k.startsWith('trash') && holds(k, note.id)) {
+		const stays = !note.deleted_time && (k === home || k.startsWith('tags/'));
+		state.notes[k] = inOrder(state.notes[k].flatMap(n => (n.id !== note.id ? [n] : stays ? [line] : [])), k);
+	}
+	push();
+}
+
+async function loadFolders() {
+	state.folders = (await getAll('folders', FOLDER_FIELDS)).sort((a, b) => byTitle(a, b) * (sorting['folders.sortOrder.reverse'] ? -1 : 1));
+}
+/**
+ * Like Joplin's sidebar, only tags on a note outside the trash. Asking takes Joplin as long as the tag has notes, so one already shown is not asked again (it goes
+ * when opened and found empty, or as Joplin restarts), and Joplin's quick search is asked first; its index can lag, so only its yes counts
+ */
+async function loadTags() {
+	const tags = (await getAll('tags', ['id', 'title'])).sort(byTitle), shown = new Set(state.tags.map(t => t.id));
+	const found = async (title: string) => !/["*]/.test(title) && (await get('search', ['id'], { query: `tag:"${title}"`, limit: 1 }).catch(() => ({ items: [] }))).items.length > 0;
+	const kept = await batched(tags, async t => shown.has(t.id) || await found(t.title) || (await get(`tags/${t.id}/notes`, ['deleted_time'], { limit: 100 })).items.some((n: any) => !n.deleted_time));
+	state.tags = tags.filter((_, i) => kept[i]);
+}
+/** After JLIDE moved or deleted something */
+async function settle(mostTagNotes = Infinity) { await Promise.all([loadFolders(), pruneTabs()]); await reload(lists(mostTagNotes)); }
+
+// ---- The open note, its headings, and tabs: every note opened, from anywhere, gets a tab next to the current one
+
+const tabIndex = (id = state.noteId) => state.tabs.findIndex(t => t.id === id);
+let target = '', steppedAt = 0, opening: Promise<any> = Promise.resolve();
+/** The open note, or, during quick steps, the one they are on their way to (else each would start from the same note) */
+const here = () => (target && Date.now() - steppedAt < 2000 ? target : state.noteId);
+/** Every note JLIDE opens: one at a time, in order, skipping those a later one has passed already; one that Joplin leaves unanswered holds the rest 3 s at most */
+function openNote(id: string) {
+	target = id;
+	steppedAt = Date.now();
+	return opening = opening.catch(warn).then(() => (!target || target === id) && Promise.race([run('openNote', id), sleep(3000)]));
+}
+const dismiss = () => state.mobile && run('dismissPluginPanels'); // Android: the panel covers the note
+const showTab = (i: number) => state.tabs[i] && openNote(state.tabs[i].id);
+const stepTab = (by: number) => showTab(wrap(tabIndex(here()), by, state.tabs.length));
+const stepHeading = (by: number) => jumpTo(wrap(state.current, by, state.headings.length));
+/** The previous or next note among those the panel shows in open notebooks (sub-notebooks first, as there) */
+function stepNote(by: number) {
+	const shown = (parent = ''): any[] => state.folders.filter(f => f.parent_id === parent && state.open.includes(`folders/${f.id}`)).flatMap(f => [...shown(f.id), ...(state.notes[`folders/${f.id}`] || [])]);
+	const notes = shown();
+	return notes.length && openNote(notes[wrap(notes.findIndex(n => n.id === here()), by, notes.length)].id);
+}
+
+const closedTabs: string[] = []; // most recent last
+function dropTab(i: number) { closedTabs.push(state.tabs.splice(i, 1)[0].id); if (closedTabs.length > 100) closedTabs.shift(); }
+/** Past the limit, the first tabs close (and can reopen), never the current one */
+function saveTabs() {
+	while (state.tabs.length > state.tabLimit) dropTab(state.tabs[0].id === state.noteId ? 1 : 0);
+	return save('tabs', state.tabs);
+}
+async function closeTab(id = state.noteId) { // the next tab, or else the previous one, replaces a closed current tab
+	const i = tabIndex(id);
+	if (i < 0) return;
+	dropTab(i);
+	await saveTabs();
+	if (id === state.noteId) await showTab(Math.min(i, state.tabs.length - 1));
+}
+/** A tab as its note is now; null if the note is gone or in the trash; unchanged if that cannot be told */
+const tabNow = (tab: Tab): Promise<Tab> => get(`notes/${tab.id}`, ['title', 'deleted_time']).then(n => (n.deleted_time ? null : { id: tab.id, title: n.title }), e => (gone(e) ? null : tab));
+async function pruneTabs() {
+	const now = new Map(await batched([...state.tabs], async t => [t.id, await tabNow(t)] as [string, Tab]));
+	await save('tabs', state.tabs.map(t => (now.has(t.id) ? now.get(t.id) : t)).filter(t => t)); // (one opened meanwhile stays)
+}
+async function reopenTab() {
+	while (closedTabs.length) {
+		const id = closedTabs.pop();
+		if (tabIndex(id) < 0 && await tabNow({ id, title: '' })) return openNote(id); // (not one that is open again)
+	}
+}
+
+let noteLoads = 0;
+const unfolded = new Map<string, number[]>(); // note ID -> its unfolded headings (all folded at first), for the last 500 notes
+const setUnfolded = (open: number[]) => { state.unfolded = remember(unfolded, state.noteId, open, 500); push('unfolded'); };
+/** Reads and shows the open note. Only the latest call counts: when notes are switched quickly, an older answer can come last */
+async function loadNote() {
+	const load = ++noteLoads, note = await joplin.workspace.selectedNote();
+	if (load !== noteLoads) return;
+	const previous = tabIndex();
+	if (note?.id !== state.noteId) Object.assign(state, { noteId: note?.id || '', current: -1, unfolded: unfolded.get(note?.id) || [] });
+	state.headings = note ? headingsOf(note) : [];
+	if (note?.id === target) target = ''; // the steps arrived
+	if (note && !note.deleted_time) { // (a note in the trash gets no tab)
+		if (tabIndex() < 0) state.tabs.splice(previous + 1, 0, { id: note.id, title: '' });
+		state.tabs[tabIndex()].title = note.title;
+	}
+	push('noteId', 'current', 'unfolded', 'headings');
+	await saveTabs();
+	return note;
+}
+
+let jumpedAt = 0;
+async function jumpTo(index: number, focusNote = false) {
+	const heading = state.headings[index];
+	if (!heading) return;
+	state.current = index;
+	jumpedAt = Date.now();
+	push('current');
+	await dismiss();
+	if (!state.mobile && focusNote) await run('focusElementNoteBody'); // first, as it can move the view
+	// By line in the Markdown editor (the viewer of split view follows); otherwise, or if Android's editor turns out to be closed, by anchor
+	const inEditor = state.mobile || (await joplinSetting('editor.codeView') && (await joplinSetting('noteVisiblePanes')).includes('editor'));
+	const byAnchor = () => run('scrollToHash', heading.slug);
+	await (inEditor ? run('editor.execCommand', { name: 'jlideGoToLine', args: [heading.line] }).catch(byAnchor) : byAnchor());
+}
+
+// ---- Reading again: no polling. All when another note opens and after syncs; what holds the open note when it changes
+
+let changeCursor = '';
+/** The notes that changed since last asked, from Joplin's change log (which logs notes only: not notebooks, tags or tagging); null when it cannot say, or they are many */
+async function changedNotes() {
+	const ids = new Set<string>();
+	for (let more = true; more;) {
+		const was = changeCursor, r = await joplin.data.get(['events'], was ? { cursor: was } : {}).catch((): any => null);
+		changeCursor = r?.cursor ?? '';
+		for (const { item_id } of r?.items || []) ids.add(item_id);
+		if (!r || !was || ids.size > 20 || ![...ids].every(id => typeof id === 'string' && ID.test(id))) return null;
+		more = r.has_more;
+	}
+	return [...ids];
+}
+/** Shows one note that changed as it is now, in open lists and tabs: it alone is read, not its whole notebook. One deleted for good leaves them */
+async function showChange(id: string) {
+	const note = await get(`notes/${id}`, NOTE_FIELDS).catch(e => { if (!gone(e)) throw e; });
+	await updateNote(note || { id, deleted_time: 1 });
+	if (tabIndex(id) >= 0) await save('tabs', state.tabs.flatMap(t => (t.id !== id ? [t] : note && !note.deleted_time ? [{ id, title: note.title }] : [])));
+}
+let refreshing: Promise<void> = null, again = false, unchecked = false, checkAll = false, checking: any;
+/**
+ * One at a time: calls meanwhile make it run once more (quick note switches do not pile up). The notes the log names are shown at once, each read alone;
+ * then, 2 s after the last call, all open notebooks and tabs are read again: the log may come late, or miss a change. All at once if the log cannot say
+ */
+function refresh() {
+	again = true;
+	clearTimeout(checking);
+	return refreshing ||= (async () => {
+		while (again) {
+			again = false;
+			const before = JSON.stringify(sorting), [note] = await Promise.all([loadNote(), loadSorting()]), resorted = JSON.stringify(sorting) !== before;
+			const ids = await changedNotes(), all = checkAll || resorted || !ids;
+			checkAll = false;
+			await Promise.all([loadFolders(), all && pruneTabs()]);
+			if (all) await reload(lists(-1)); // (tags are slow)
+			else await batched(ids, showChange);
+			unchecked = !all && (unchecked || ids.length > 0);
+			if (note) await updateNote(note); else push(); // (one just made may not be in the log yet)
+		}
+	})().finally(() => {
+		refreshing = null;
+		if (unchecked) checking = setTimeout(() => { checkAll = true; void safely(refresh, warn)(); }, 2000);
+	});
+}
+
+// ---- Deleting unused attachments
+
+let cleaning: Promise<any> = null; // one at a time
+/**
+ * After asking, deletes every attachment that no note links to: no note's text has its ID (notes in the trash and conflicts included). The notes
+ * themselves are read, as Joplin's indexes of links and of search lag behind syncs and edits, and cannot read encrypted or locked notes. So it waits
+ * while any note is still encrypted or locked, while a sync runs and, with sync on, until a sync has completed without errors. Attachments younger than
+ * a week are kept: another device may not have uploaded their note yet. The API cannot see note history: the dialog says so
+ */
+async function clean() {
+	const { sync } = state, started = Date.now();
+	if (sync.running || ((await joplinSetting('sync.target')) && (!sync.time || sync.errors))) return notify('Sync without errors first');
+	const unused = new Set<string>((await getAll('resources', ['id', 'created_time'])).filter(r => started - r.created_time > 7 * 86400000).map(r => r.id));
+	/**
+	 * Leaves out of unused what notes link to: all notes, or those changed since a time (newest first). False if a note cannot be read. A note deleted
+	 * for good meanwhile shifts the pages, which then skip a note: so all IDs are listed after, and those not seen are read one by one
+	 */
+	const spareLinked = async (since = 0) => {
+		const query = { ...WITH_TRASH, include_conflicts: '1', ...(since ? { order_by: 'updated_time', order_dir: 'DESC' } : {}) };
+		const fields = ['id', 'body', 'encryption_applied', 'updated_time'], seen = new Set<string>();
+		const spare = async (n: any) => {
+			seen.add(n.id);
+			if (n.encryption_applied || n.body === 'The content of this note is locked') { await notify('Unlock encrypted or locked notes first'); return false; }
+			for (const id of (n.body || '').match(/[0-9a-f]{32}/g) || []) unused.delete(id);
+			return true;
+		};
+		if (!unused.size) return true;
+		for await (const items of pages('notes', fields, query)) {
+			for (const n of items) if (!await spare(n)) return false;
+			if (!items.every(n => n.updated_time >= since)) break;
+		}
+		for (const { id, updated_time } of await getAll('notes', ['id', 'updated_time'], query)) if (!seen.has(id) && updated_time >= since) {
+			const n = await get(`notes/${id}`, fields).catch(e => { if (!gone(e)) throw e; });
+			if (n && !await spare(n)) return false;
+		}
+		return true;
+	};
+	if (!await spareLinked()) return;
+	await batched([...unused], async id => { if ((await get(`resources/${id}/notes`, ['id'])).items.length) unused.delete(id); }); // to be sure, those Joplin's index links too
+	if (!unused.size) return notify('No unused attachments');
+	if (!await confirm(`Delete ${unused.size} unused attachment(s)? Note history loses them too. This cannot be undone.`)) return;
+	if (!await spareLinked(started - 60000)) return; // again: a link added meanwhile keeps its attachment
+	let deleted = 0, failed = 0;
+	for (const id of unused) if (state.sync === sync) await remove(`resources/${id}`).then(() => deleted++, () => failed++); // one at a time; none once a sync has run
+	const kept = unused.size - deleted - failed;
+	await notify(`Deleted ${deleted} unused attachment(s)${failed ? `; ${failed} could not be deleted` : ''}${kept ? `; ${kept} kept: a sync ran meanwhile` : ''}`, failed ? ToastType.Error : ToastType.Success);
+}
+
+// ---- Commands
+
+const foldHeadings = async () => { await showSection('outline'); setUnfolded(state.unfolded.length ? [] : state.headings.map((_, i) => i)); };
+async function foldNotebooks() { // all folded if any is open, else all open
+	await showSection('notes');
+	const open = state.open.filter(k => k.startsWith('folders/')), all = state.folders.map(f => `folders/${f.id}`);
+	if (open.length) close(open); else state.open.push(...all);
+	await reload(open.length ? [] : all);
+}
+const toggleSection = (name: string) => async () => { await panels().show(panel); await flipSection(name); };
+const pickHeading = () => { const { headings } = state; return pick('Go to heading', headings, i => jumpTo(state.headings.indexOf(headings[i]), true)); }; // (none if the note changed meanwhile)
+async function pickNote() { // a notebook, by its path (Projects / Sub), then one of its notes
+	const paths = (parent = '', prefix = ''): any[] => state.folders.filter(f => f.parent_id === parent).flatMap(f => [{ key: `folders/${f.id}`, text: prefix + f.title }, ...paths(f.id, `${prefix}${f.title} / `)]);
+	const folders = paths();
+	await pick('Go to notebook', folders, async i => {
+		const { key, text } = folders[i], notes = await listNotes(key);
+		await pick(`Go to a note in ${text}`, notes.map(n => ({ text: n.title })), j => actions.open(notes[j].id));
+	});
+}
+const setTabLimit = () => pick(`Max tabs, 1 to 100 (now ${state.tabLimit})`, null, async (_, typed) => {
+	const limit = Math.round(+typed);
+	if (!(limit >= 1 && limit <= 100)) return notify('Type a number from 1 to 100');
+	await save('tabLimit', limit);
+	await saveTabs();
+});
+
+/** Name, label, default shortcut (all changeable in Keyboard Shortcuts), and what JLIDE's do; the last ones are Joplin's, for the panel's buttons */
+const commands: [string, string, string, (()=> any)?][] = [
+	['jlide.toggle', 'show or hide the panel', 'CmdOrCtrl+Shift+A', async () => panels().show(panel, !await panels().visible(panel))],
+	['jlide.menu', 'show or hide the panel\'s menu', mac ? 'Ctrl+Cmd+M' : 'Ctrl+Shift+W', inPanel('menu')], // (Cmd+Shift+Q logs out on macOS)
+	['jlide.search', 'search all notes', mac ? 'Cmd+Option+F' : 'Ctrl+Shift+F', inPanel('search')],
+	['jlide.toggleOutline', 'fold or unfold the outline', 'CmdOrCtrl+Shift+H', toggleSection('outline')], // (Ctrl+Shift+O is Joplin's)
+	['jlide.foldHeadings', 'fold or unfold all headings', 'CmdOrCtrl+Shift+J', foldHeadings],
+	['jlide.toggleNotes', 'fold or unfold the notes', 'CmdOrCtrl+Shift+X', toggleSection('notes')],
+	['jlide.foldNotebooks', 'fold or unfold all notebooks', 'CmdOrCtrl+Shift+C', foldNotebooks],
+	['jlide.toggleTags', 'fold or unfold the tags', '', toggleSection('tags')], // (no free key that is safe everywhere: set one in Keyboard Shortcuts)
+	['jlide.gotoHeading', 'go to heading', 'CmdOrCtrl+Shift+E', pickHeading],
+	['jlide.gotoNote', 'go to note by notebook', 'CmdOrCtrl+Shift+R', pickNote], // (Ctrl+Shift+D duplicates a line)
+	['jlide.previousNote', 'previous note', `${stepKeys}+Shift+Left`, () => stepNote(-1)],
+	['jlide.nextNote', 'next note', `${stepKeys}+Shift+Right`, () => stepNote(1)],
+	['jlide.previousHeading', 'previous heading', `${stepKeys}+Left`, () => stepHeading(-1)],
+	['jlide.nextHeading', 'next heading', `${stepKeys}+Right`, () => stepHeading(1)],
+	['jlide.nextTab', 'next tab', 'Ctrl+Tab', () => stepTab(1)],
+	['jlide.previousTab', 'previous tab', 'Ctrl+Shift+Tab', () => stepTab(-1)],
+	['jlide.closeTab', 'close tab', mac ? 'Cmd+Option+W' : 'Ctrl+F4', () => closeTab()], // (Cmd+W closes Joplin's window)
+	['jlide.reopenTab', 'reopen closed tab', 'CmdOrCtrl+Alt+Shift+T', reopenTab], // (Ctrl+Shift+T inserts the time)
+	['jlide.clean', 'delete unused attachments', '', () => cleaning ||= clean().finally(() => { cleaning = null; })],
+	['jlide.lineNumbers', 'show or hide line numbers', mac ? 'Cmd+Option+Y' : 'Ctrl+Shift+Y', async () => {
+		await save('lineNumbers', !state.lineNumbers);
+		await run('editor.execCommand', { name: 'jlideLineNumbers', args: [state.lineNumbers] }).catch(warn); // (no Markdown editor open)
+	}],
+	['jlide.bars', 'show or hide note bars', mac ? 'Ctrl+Cmd+B' : 'Ctrl+Shift+Q', async () => { await save('hideBars', !state.hideBars); await styleWindow(); }],
+	['jlide.tabBar', 'tab bar: with 2+ tabs, always or never', '', () => save('tabBar', (state.tabBar + 1) % 3)],
+	['jlide.tabLimit', 'how many tabs can be open', '', setTabLimit],
+	['synchronize', 'synchronize', 'CmdOrCtrl+S'],
+	['newNote', 'new note, in the open note\'s notebook', 'CmdOrCtrl+N'],
+	['newFolder', 'new notebook', ''],
+	['setTags', 'tags of the open note', mac ? 'Option+Cmd+T' : 'Ctrl+Alt+T'],
+	['emptyTrash', 'empty trash', ''],
+	['toggleMenuBar', 'show or hide Joplin\'s menu bar', 'Ctrl+Shift+M'],
+];
+/** The commands with their shortcuts as set in Keyboard Shortcuts: Joplin keeps the changed ones in a file; a missing or odd one is ignored */
+async function describeCommands() {
+	const changed = state.mobile ? [] : await joplinSetting('profileDir').then(dir => joplin.require('fs-extra').readJson(`${dir}/keymap-desktop.json`)).catch((): any => null);
+	const own = new Map<string, any>((Array.isArray(changed) ? changed : []).map(k => [k?.command, k?.accelerator]));
+	for (const [name, label, accelerator] of commands) {
+		const key = own.has(name) ? own.get(name) : accelerator;
+		state.commands[name] = { label, key: typeof key === 'string' ? key.slice(0, 100).replace('CmdOrCtrl', mac ? 'Cmd' : 'Ctrl').replace(/\bLeft$/, '←').replace(/\bRight$/, '→') : '' };
+	}
+}
+
+/** For Android and iOS, where plugins have no shortcuts of their own: the commands whose keys the Markdown editor handles (cursor.ts), by key as CodeMirror names it */
+const editorKeys = () => Object.fromEntries(commands.filter(([name, , key]) => key && /^jlide\.(goto|fold|toggle.|lineNumbers|(previous|next)(Heading|Note))/.test(name)).map(([name, , key]) =>
+	[key.replace('CmdOrCtrl', 'Mod').replace('Option', 'Alt').replace(/(Left|Right)$/, 'Arrow$1').replace(/\+(\w)$/, (_, letter) => `+${letter.toLowerCase()}`).replace(/\+/g, '-'), name.slice(6)]));
+
+// ---- What the views ask for (panel.js)
+
+/** All notebooks by ID, in the trash too (fresh data: the panel may be older), and those from one up to the top: null if a sync left them in a loop */
+async function readFolders() {
+	const all = new Map<string, any>((await getAll('folders', [...FOLDER_FIELDS, 'share_id'], WITH_TRASH)).map(f => [f.id, f]));
+	return { all, upFrom: (id: string) => { const up = new Set<string>(); for (; all.has(id); id = all.get(id).parent_id) { if (up.has(id)) return null; up.add(id); } return [...up]; } };
+}
+
+const actions: Record<string, (...args: any[])=> any> = {
+	ready: () => state,
+	open: async (id: string) => { await openNote(id); await dismiss(); },
+	async command(name: string, ...args: any[]) { // only those the panel uses
+		if (!has(state.commands, name) && !/^(deleteNote|permanentlyDeleteNote|openFolderDialog|renameTag|focusElementNoteTitle)$/.test(name)) return;
+		if (name === 'deleteNote') { // Joplin's own does not ask
+			const [ids] = args;
+			if (!Array.isArray(ids) || !ids.length) return;
+			if (!await confirm(`Move ${ids.length === 1 ? `"${(await get(`notes/${ids[0]}`, ['title'])).title}"` : `${ids.length} notes`} to the trash?`)) return;
+		}
+		await run(name, ...args);
+		if (/deleteNote|emptyTrash/i.test(name)) await settle();
+	},
+	pick: (index: number) => { picked = index; },
+	search: (query: string) => get('search', NOTE_FIELDS, { query: query.slice(0, 1000), limit: 50 }).then(r => r.items, () => 'Invalid search'),
+	section: flipSection,
+	outlineShare: (share: number) => save('outlineShare', checked.outlineShare(share)),
+	fold: (index: string) => state.headings[+index] && setUnfolded(flip(state.unfolded, +index)),
+	jump: (index: string) => jumpTo(+index),
+	/** Opens or closes a notebook, tag or the trash */
+	async toggle(key: string) {
+		if (!/^(trash|(folders|tags|trash)\/\w+)$/.test(key)) return;
+		if (state.open.includes(key)) { close([key]); return push(); }
+		state.open.push(key);
+		await reload([key]);
+	},
+	closeTab,
+	async moveTab(id: string, to: string, after: boolean) {
+		if (id === to || tabIndex(id) < 0 || tabIndex(to) < 0) return;
+		const [tab] = state.tabs.splice(tabIndex(id), 1);
+		state.tabs.splice(tabIndex(to) + +after, 0, tab);
+		await saveTabs();
+	},
+	/** Into a notebook, out of the trash too. As Joplin's own move: a note keeps its modified time and takes the notebook's share */
+	async moveNotes(ids: string[], folderId: string) {
+		const target = () => get(`folders/${folderId}`, ['share_id', 'deleted_time']), { share_id, deleted_time } = await target(), was = new Map<string, any>();
+		if (deleted_time) return notify('To trash notes, delete them'); // not into the trash: they would vanish
+		const moved = await batched(ids, id => (async () => {
+			const note = await get(`notes/${id}`, ['parent_id', 'deleted_time', 'share_id', 'user_updated_time']);
+			was.set(id, note);
+			await put(`notes/${id}`, { parent_id: folderId, deleted_time: 0, share_id: share_id || '', user_updated_time: note.user_updated_time });
+		})().then(() => true, () => false));
+		const trashed = (await target()).deleted_time, failed = moved.filter(ok => !ok).length;
+		if (trashed) await batched([...was], ([id, note]) => put(`notes/${id}`, note).catch(warn)); // by a sync meanwhile: the notes go back, or else they would vanish in it
+		await settle(MANY);
+		if (trashed) return notify('The notebook was trashed meanwhile: notes not moved');
+		if (failed) throw new Error(`${failed} of ${ids.length} notes not moved`);
+	},
+	/** Into another notebook, or to the top level (to: ""); out of the trash too (restored with what was deleted with it). As Joplin's own move: never the top of a shared notebook */
+	async moveFolder(id: string, to: string) {
+		if ((await get(`folders/${id}`, ['deleted_time'])).deleted_time) await run('restoreFolder', [id]);
+		const { all, upFrom } = await readFolders(), folder = all.get(id), up = upFrom(to);
+		// Not into itself, its sub-notebooks, the trash, or notebooks a sync left in a loop: it would vanish
+		const bad = !folder || (to && !all.has(to)) || !up || up.some(f => f === id || all.get(f).deleted_time), sharedTop = folder?.share_id && !folder.parent_id;
+		if (bad || sharedTop) await notify(sharedTop ? 'Cannot move the top of a shared notebook' : 'Cannot move notebook to this location', ToastType.Error);
+		else await put(`folders/${id}`, { parent_id: to, ...(folder.share_id && !to ? { share_id: '' } : {}) }); // (at the top, a shared sub-notebook leaves its share)
+		await settle(MANY);
+	},
+	/** With all it holds, to the trash or for good, after asking */
+	async deleteFolder(id: string, forGood = false) {
+		const { all, upFrom } = await readFolders(), what = `"${all.get(id)?.title}" and everything in it`;
+		if (!all.has(id)) return settle(MANY); // already gone
+		if (!upFrom(id)) return notify('A sync left this notebook in a loop: Joplin cannot delete it', ToastType.Error);
+		const inbox = id === (await joplinSetting('sync.10.inboxId')) ? ' It is your Joplin Cloud inbox: recent email to it may be lost.' : '';
+		if (!await confirm((forGood ? `Permanently delete ${what}? This cannot be undone.` : `Move ${what} to the trash?`) + inbox)) return;
+		try { // for good, the notes under it too, also those already in the trash: Joplin's own delete leaves them
+			for (const f of forGood ? all.keys() : []) if (upFrom(f)?.includes(id)) await batched(await getAll(`folders/${f}/notes`, ['id'], WITH_TRASH), n => remove(`notes/${n.id}`, true));
+			await remove(`folders/${id}`, forGood);
+		} finally { await settle(); } // (also if it failed halfway)
+	},
+	async toggleTodo(id: string, done: boolean) { await put(`notes/${id}`, { todo_completed: done ? Date.now() : 0 }); await updateNote(await get(`notes/${id}`, NOTE_FIELDS)); },
+	/** After Joplin's tags or rename box. A tag of many notes, slow to list, only gets the open note added or removed */
+	async reload() {
+		await Promise.all([loadTags(), loadFolders()]);
+		await reload(lists(MANY)); // (after the tags: reading a tag's notes drops it if empty)
+		const note = state.noteId && await get(`notes/${state.noteId}`, NOTE_FIELDS), mine = note ? (await getAll(`notes/${note.id}/tags`, ['id'])).map(t => `tags/${t.id}`) : [];
+		for (const k of state.open.filter(k => !lists(MANY).includes(k))) state.notes[k] = inOrder([...state.notes[k].filter(n => n.id !== note?.id), ...(mine.includes(k) && !note.deleted_time ? [note] : [])], k);
+		push();
+	},
+	/** Plugins are only told that a sync had errors; Joplin writes them to log.txt: that sync's warnings, in its last megabyte (it can reach 100) */
+	async syncError() {
+		if (state.mobile) return 'On Android, see the log in Joplin\'s settings.';
+		const file = `${await joplinSetting('profileDir')}/log.txt`, fs = joplin.require('fs-extra'), { size } = await fs.stat(file);
+		let log = '';
+		for await (const part of fs.createReadStream(file, { start: Math.max(0, size - 1e6), encoding: 'utf8' })) log += part;
+		const warnings = log.slice(log.lastIndexOf('There was some errors:')).split('\n').slice(1).map(l => l.split('Synchronizer: [warn] ')[1]).filter(l => l);
+		return warnings.slice(0, 20).join('\n') || `No error details in ${file}`;
+	},
+};
+
+/** From a view: an action and its arguments; anything else is ignored */
+const onViewMessage = safely((m: any) => (has(actions, m?.type) && Array.isArray(m.args) ? actions[m.type](...m.args) : undefined));
+
+/** From the Markdown editor (cursor.ts): one of JLIDE's commands to run; as it starts, what it needs to know; or the cursor's line */
+function onEditorMessage(m: any) {
+	if (m?.command) return has(state.commands, `jlide.${m.command}`) && run(`jlide.${m.command}`);
+	if (m?.start) return { lineNumbers: state.lineNumbers, keys: state.mobile ? editorKeys() : {} };
+	if (!(m?.line >= 0)) return;
+	if (Date.now() - jumpedAt < 1000) return; // just after a jump, Joplin may move the cursor (into a tall table above)
+	state.current = state.headings.reduce((last, h, i) => (h.line <= m.line ? i : last), -1); // the last heading at or above the cursor
+	push('current');
+}
 
 joplin.plugins.register({
 	onStart: async () => {
-		state.mobile = mobile = (await joplin.versionInfo()).platform === 'mobile';
-		const saved = { outlineShare: 0, tabs: '[]', hideBars: false, lineNumbers: false, sections: '["tags"]', tabBar: 0, tabLimit: 10 }; // JLIDE's own settings, kept by Joplin (not shown)
-		await joplin.settings.registerSettings(Object.fromEntries(Object.entries(saved).map(([k, value]) => [k, { value, public: false, label: k, type: { number: SettingItemType.Int, boolean: SettingItemType.Bool }[typeof value] ?? SettingItemType.String }])));
-		const setting = async (key: string, min: number, max: number, unset: number) => Math.min(max, Math.max(min, Math.round(+(await joplin.settings.value(key))) || unset)); // a number in range, whatever was stored
-		state.outlineShare = await setting('outlineShare', 0, 1000, 0); state.hideBars = !!(await joplin.settings.value('hideBars')); state.lineNumbers = !!(await joplin.settings.value('lineNumbers')); state.closed = folded(await joplin.settings.value('sections')); state.tabBar = await setting('tabBar', 0, 2, 0); state.tabLimit = await setting('tabLimit', 1, 100, 10);
-		const seen = new Set<string>(); state.tabs = await joplin.settings.value('tabs').then((s: string) => JSON.parse(s)).then((t: any) => (Array.isArray(t) ? t.filter(x => typeof x?.id === 'string' && !seen.has(x.id) && seen.add(x.id)).slice(0, 100).map(x => ({ id: x.id, title: String(x.title ?? '') })) : [])).catch((): any[] => []); // none if unreadable; each note once, 100 at most (the most tabs)
+		state.mobile = (await joplin.versionInfo()).platform === 'mobile';
+		const keys = Object.keys(checked) as Key[], types: Record<string, SettingItemType> = { number: SettingItemType.Int, boolean: SettingItemType.Bool, object: SettingItemType.String };
+		await joplin.settings.registerSettings(Object.fromEntries(keys.map(k => [k, { value: stored(state[k]), type: types[typeof state[k]], public: false, label: k }])));
+		await Promise.all(keys.map(async k => { (state as any)[k] = checked[k](await joplin.settings.value(k)); }));
+		await Promise.all([styleWindow(), describeCommands()]);
 
-		panel = await joplin.views.panels.create('jlide'); await joplin.views.panels.setHtml(panel, `<style>${CSS}</style><div id="nav-app"></div>`);
-		if (!mobile) { tabBar = await joplin.views.panels.create('tabs'); await joplin.views.panels.setHtml(tabBar, `<style>${CSS}</style><div id="nav-tabs"></div>`); } // put it above the note in View > Change application layout
-		picker = await joplin.views.dialogs.create('headingPicker'); await joplin.views.dialogs.setFitToContent(picker, true);
-		asker = await joplin.views.dialogs.create('confirm'); await joplin.views.dialogs.setFitToContent(asker, true); await joplin.views.dialogs.setButtons(asker, [{ id: 'delete', title: 'Delete' }, { id: 'cancel' }]); // no "ok": Enter does not delete
-		for (const view of [panel, tabBar].filter(v => v)) await joplin.views.panels.onMessage(view, m => actions.hasOwnProperty(m.type) && Promise.resolve(actions[m.type](m)).catch((e: any) => { if (!/^(search|ready)$/.test(m.type)) notify(`JLIDE: ${e?.message || e}`, ToastType.Error); throw e; }));
-		await joplin.views.panels.onMessage(picker, m => { picked = Number.isInteger(m.index) ? m.index : -1; }); await windowCss(); // (listening before the script can talk; and Joplin's window styled)
-		for (const view of [panel, tabBar, picker].filter(v => v)) await joplin.views.panels.addScript(view, './panel.js'); // works for dialogs too
+		const addPanel = async (id: string, element: string) => { const view = await panels().create(id); await panels().setHtml(view, `<style>${CSS}</style><div id="${element}"></div>`); return view; };
+		panel = await addPanel('jlide', 'nav-app');
+		if (!state.mobile) tabBar = await addPanel('tabs', 'nav-tabs'); // above the note once put there in View > Change application layout
+		[picker, asker] = await Promise.all(['headingPicker', 'confirm'].map(id => dialogs().create(id)));
+		const own = commands.filter(([, , , execute]) => execute);
+		await Promise.all([ // what does not wait for one another, together: each is a round trip to Joplin
+			...[picker, asker].map(dialog => dialogs().setFitToContent(dialog, true)),
+			dialogs().setButtons(asker, [{ id: 'delete', title: 'Delete' }, { id: 'cancel' }]), // no "ok": Enter does not delete
+			...[panel, tabBar, picker].filter(v => v).map(async view => { await panels().onMessage(view, onViewMessage); await panels().addScript(view, './panel.js'); }), // (works for dialogs too)
+			joplin.contentScripts.register(ContentScriptType.CodeMirrorPlugin, 'jlideCursor', './cursor.js').then(() => joplin.contentScripts.onMessage('jlideCursor', onEditorMessage)),
+			...own.map(([name, label, , execute]) => joplin.commands.register({ name, label: `JLIDE: ${label}`, execute: safely(execute) })),
+		]);
+		if (!state.mobile) await joplin.views.menus.create('jlide-menu', 'JLIDE', own.map(([commandName, , key]) => ({ commandName, accelerator: key || undefined })), MenuItemLocation.Tools);
 
-		await joplin.contentScripts.register(ContentScriptType.CodeMirrorPlugin, 'jlideCursor', './cursor.js'); await joplin.contentScripts.onMessage('jlideCursor', (m: any) => {
-			if (m.command) return ours.has(`jlide.${m.command}`) && run(`jlide.${m.command}`); // the editor's own keys (on Android) and Ctrl+Alt+scroll: JLIDE's commands only
-			// A Markdown editor starting asks for line numbers. Just after a jump, the cursor's line is not taken (Joplin may move it, into a tall table above)
-			if (m.lineNumbers) return state.lineNumbers; if (!Number.isInteger(m.line) || Date.now() - jumpedAt < 1000) return; const current = state.headings.reduce((c, h, i) => (h.line <= m.line ? i : c), -1); // the last heading at or above the cursor
-			if (current !== state.current) { state.current = current; toPanel({ current }); } // alone: redraws only the outline
-		});
-
-		const flip = async (k: 'hideBars' | 'lineNumbers') => { await joplin.settings.setValue(k, state[k] = !state[k]); push(); }, mac = /Mac/.test(navigator.platform), toggle = async () => joplin.views.panels.show(panel, !(await joplin.views.panels.visible(panel))), keys: Record<string, string> = { synchronize: 'CmdOrCtrl+S', newNote: 'CmdOrCtrl+N', setTags: mac ? 'Option+Cmd+T' : 'Ctrl+Alt+T', toggleMenuBar: 'Ctrl+Shift+M' }; // Joplin's, for the tooltips
-		const items: MenuItem[] = []; for (const [name, label, accelerator, execute] of [ // default shortcuts, all changeable in Keyboard Shortcuts
-			['toggle', 'show or hide the panel', 'CmdOrCtrl+Shift+A', toggle], ['menu', "show or hide the panel's menu", mac ? 'Ctrl+Cmd+M' : 'Ctrl+Shift+W', showing({ toggleMenu: true })], // one-handed; the menu (Cmd+Shift+Q logs out on macOS)
-			// Search; fold or unfold a section (Ctrl+Shift+O is Joplin's), or everything in it (the key next to it; no Alt, which is AltGr on the right in many layouts)
-			['search', 'search all notes', mac ? 'Cmd+Option+F' : 'Ctrl+Shift+F', showing({ focusSearch: true })], ...[['outline', 'H', 'Headings', 'J'], ['notes', 'X', 'Notebooks', 'C']].flatMap(([section, key, all, allKey]) => [[`toggle${section[0].toUpperCase()}${section.slice(1)}`, `fold or unfold the ${section}`, `CmdOrCtrl+Shift+${key}`, showing({ toggleSection: section })], [`fold${all}`, `fold or unfold all ${all.toLowerCase()}`, `CmdOrCtrl+Shift+${allKey}`, showing({ foldAll: section })]]),
-			['gotoHeading', 'go to heading', 'CmdOrCtrl+Shift+E', () => { const h = state.headings; return pick('Go to heading', h, i => jumpTo(state.headings.indexOf(h[i]), true)); }], // (none if a sync changed the note meanwhile)
-			['gotoNote', 'go to note by notebook', 'CmdOrCtrl+Shift+R', pickNote], // next to E; Ctrl+Shift+D duplicates a line
-			// Previous and next note (in open notebooks) and heading (Option+arrows move by word on macOS)
-			...([['note', 'Note', 'Shift+', stepNote], ['heading', 'Heading', '', stepHeading]] as [string, string, string, (by: number) => any][]).flatMap(([what, What, shift, step]) => [['previous', 'Left', -1], ['next', 'Right', 1]].map(([dir, arrow, by]: any[]) => [`${dir}${What}`, `${dir} ${what}`, `${mac ? 'Ctrl+Option' : 'Ctrl+Alt'}+${shift}${arrow}`, () => step(by)])),
-			['nextTab', 'next tab', 'Ctrl+Tab', () => stepTab(1)], ['previousTab', 'previous tab', 'Ctrl+Shift+Tab', () => stepTab(-1)],
-			['closeTab', 'close tab', mac ? 'Cmd+Option+W' : 'Ctrl+F4', () => closeTab()], // Cmd+W closes Joplin's window
-			['reopenTab', 'reopen closed tab', 'CmdOrCtrl+Alt+Shift+T', async () => { while (closedTabs.length) { const id = closedTabs.pop(); if (!(await joplin.data.get(['notes', id], { fields: ['deleted_time'] }).catch((e: any) => ({ deleted_time: +missing(e) }))).deleted_time) return run('openNote', id); } }], // skipping deleted notes, and those in the trash; Ctrl+Shift+T inserts the time
-			['clean', 'delete unused attachments', undefined, cleanAttachments], ['lineNumbers', 'show or hide line numbers', mac ? 'Cmd+Option+Y' : 'Ctrl+Shift+Y', async () => { await flip('lineNumbers'); await run('editor.execCommand', { name: 'jlideLineNumbers', args: [state.lineNumbers] }).catch((): any => null); }], ['bars', 'show or hide note bars', mac ? 'Ctrl+Cmd+B' : 'Ctrl+Shift+Q', async () => { await flip('hideBars'); await windowCss(); }], ['tabBar', 'tab bar: with 2+ tabs, always or never', undefined, async () => { await joplin.settings.setValue('tabBar', state.tabBar = (state.tabBar + 1) % 3); push(); }],
-		] as [string, string, string, ()=> any][]) {
-			await joplin.commands.register({ name: `jlide.${name}`, label: `JLIDE: ${label}`, execute }); keys[`jlide.${name}`] = accelerator; ours.add(`jlide.${name}`);
-			items.push({ commandName: `jlide.${name}`, accelerator }); }
-		// Its own submenu under Tools; the shortcuts work as for any menu item. Joplin shows each command's label there, and every item needs a command (no separators)
-		if (!mobile) await joplin.views.menus.create('jlide-menu', 'JLIDE', items, MenuItemLocation.Tools);
-
-		// The shortcuts as set in Keyboard Shortcuts (Joplin keeps the changed ones in keymap-desktop.json), shown in the panel's tooltips; a missing or odd file is ignored
-		for (const k of mobile ? [] : await (async () => joplin.require('fs-extra').readJson(`${await joplinSetting('profileDir')}/keymap-desktop.json`))().then(list => (Array.isArray(list) ? list : []), (): any[] => [])) if (typeof k?.command === 'string') keys[k.command] = k.accelerator; state.keys = Object.fromEntries(Object.entries(keys).filter(([, v]) => typeof v === 'string' && v && v.length < 100).map(([k, v]) => [k, v.replace('CmdOrCtrl', mac ? 'Cmd' : 'Ctrl').replace(/\bLeft$/, '←').replace(/\bRight$/, '→')]));
-		// No polling: notebooks reload when another note is opened and after syncs; open notebooks also when the note changes
-		const refreshAll = async (): Promise<any> => { if (refreshing) { again = true; return refreshing; } // one at a time: calls meanwhile make it run once more (quick note switches do not pile up)
-			return refreshing = (async () => { do { again = false; const sorted = JSON.stringify(sorting); await loadSorting(); const resorted = JSON.stringify(sorting) !== sorted, fresh = (await changes()) || resorted;
-				// No note changed: notebooks' note lists are not read again (nor the trash's), unless the open note is missing (just made, not yet in the log)
-				const [, , note] = await Promise.all([loadFolders(!resorted), saveTabs(fresh), loadNote()]), key = note && `folders/${note.parent_id}`;
-				await reloadOpen(undefined, false, fresh || (state.open.includes(key) && !state.notes[key]?.some(n => n.id === note.id))); push(); } while (again); })().finally(() => { refreshing = null; }); };
-		await joplin.workspace.onNoteSelectionChange(refreshAll); await joplin.workspace.onNoteChange(async () => { const note = await loadNote(); if (note) await reloadOpen(note); else push(); }); // (none: a newer read is under way, or no note)
-		await joplin.workspace.onSyncStart(() => { state.sync.running = true; push(); });
-		// After a sync, its result at once; a second later (Joplin logs note changes in the background) all again, as at a note switch, and tags with up to 500 notes
-		await joplin.workspace.onSyncComplete(async (e: any) => { state.sync = { running: false, time: Date.now(), errors: !!e.withErrors }; foldersAt = ''; push(); await sleep(1000); await Promise.all([loadTags(), refreshAll()]); await reloadOpen(undefined, 500, false); }); // (see reloadOpen)
-		await loadTags(); await refreshAll(); }, });
+		await Promise.all([
+			joplin.workspace.onNoteSelectionChange(safely(refresh, warn)),
+			joplin.workspace.onNoteChange(safely(async () => { const note = await loadNote(); if (note) await updateNote(note); }, warn)),
+			joplin.workspace.onSyncStart(() => { state.sync = { ...state.sync, running: true }; push('sync'); }),
+			// Its result at once; a second later (Joplin logs note changes in the background) all again, as at a note switch, and tags
+			joplin.workspace.onSyncComplete(safely(async ({ withErrors }: any) => {
+				state.sync = { running: false, time: Date.now(), errors: !!withErrors };
+				push('sync');
+				await sleep(1000);
+				await Promise.all([loadTags(), refresh()]);
+				await reload(lists(MANY).filter(k => k.startsWith('tags/')));
+			}, warn)),
+			safely(refresh, warn)(), safely(loadTags, warn)(),
+		]);
+		push();
+	},
+});

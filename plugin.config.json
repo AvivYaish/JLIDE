@@ -1,1 +1,1 @@
-{ "extraScripts": ["cursor.ts"] }
+{ "extraScripts": ["cursor.ts", "panel.js"] }
