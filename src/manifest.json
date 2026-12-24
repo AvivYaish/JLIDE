@@ -6,7 +6,8 @@
 	"name": "JLIDE",
 	"description": "Lite IDE functionality in Joplin.",
 	"author": "Aviv Yaish",
-	"homepage_url": "https://github.com/AvivYaish/",
+	"homepage_url": "https://github.com/AvivYaish/JLIDE",
+	"repository_url": "https://github.com/AvivYaish/JLIDE",
 	"keywords": [
 		"outline",
 		"toc",

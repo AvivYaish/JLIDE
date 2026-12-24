@@ -135,7 +135,9 @@ function createPluginArchive(sourceDir, destPath) {
 	if (!distFiles.length) throw new Error('Plugin archive was not created because the "dist" directory is empty');
 	fs.removeSync(destPath);
 
-	tar.create(
+	// tar 8 dropped the `sync` option (tar.create now always returns a promise), so the
+	// info file's _publish_hash was being taken of a not-yet-written archive.
+	(tar.createSync || tar.create)(
 		{
 			strict: true,
 			portable: true,

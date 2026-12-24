@@ -3,13 +3,23 @@
   "version": "1.0.3",
   "description": "Lite IDE functionality in Joplin.",
   "scripts": {
-    "dist": "webpack --env joplin-plugin-config=buildMain && webpack --env joplin-plugin-config=buildExtraScripts && webpack --env joplin-plugin-config=createArchive"
+    "dist": "webpack --env joplin-plugin-config=buildMain && webpack --env joplin-plugin-config=buildExtraScripts && webpack --env joplin-plugin-config=createArchive",
+    "prepare": "npm run dist"
   },
   "keywords": [
     "joplin-plugin"
   ],
   "license": "MIT",
-  "private": true,
+  "files": [
+    "publish"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AvivYaish/JLIDE.git"
+  },
+  "bugs": {
+    "url": "https://github.com/AvivYaish/JLIDE/issues"
+  },
   "devDependencies": {
     "@codemirror/commands": "^6.10.3",
     "@codemirror/language": "^6.12.3",
@@ -31,5 +41,5 @@
     "markdown-it": "15.0.3"
   },
   "author": "Aviv Yaish",
-  "homepage": "https://github.com/AvivYaish/"
+  "homepage": "https://github.com/AvivYaish/JLIDE#readme"
 }
