@@ -2,7 +2,7 @@
 Joplin Lite IDE (JLIDE).
 A Lite IDE plugin for Joplin with tabs, a unified outline/notebooks/notes/tags side panel, heading folding, jump-to-note/heading pickers, multi-cursor support, unused attachment cleaner, and more.
 
-Also, check out [Elite Syncopations](https://github.com/AvivYaish/elite-syncopations), a VSCode plugin to work on Joplin sync folders, without having to run Joplin in the background.
+Also, check out [Elite Syncopations](https://github.com/AvivYaish/elitesyncopations), a VSCode plugin to work on Joplin sync folders, without having to run Joplin in the background.
 
 <center>
 
