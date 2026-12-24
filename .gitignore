@@ -1,0 +1,9 @@
+# Dependencies (also covers test/node_modules)
+node_modules/
+
+# Build output: created by "npm install" / "npm run dist"
+dist/
+publish/
+
+# Created by "npm pack"
+*.tgz
